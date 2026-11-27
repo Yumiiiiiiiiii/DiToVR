@@ -41,7 +41,12 @@ impl Workspace {
 
     pub(super) fn allowlist_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.p();
+        let spec = ditovr_core::config::schema::spec(
+            ditovr_core::config::schema::SettingKey::WhitelistChannelIds,
+        );
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_3()
             .mt_4()
             .pt_4()
@@ -51,22 +56,36 @@ impl Workspace {
             .border_color(rgb(p.line))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("許可リスト"),
+                            .child(spec.label),
                     )
-                    .child(self.note(format!("{} / {LIMIT}件", self.allowlist.len()))),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(self.note(format!("{} / {LIMIT}件", self.allowlist.len()))),
+                    ),
             )
+            .child(div().w_full().min_w_0().child(self.note(spec.description)))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(px(13.))
                     .child("チャンネルIDまたはメッセージリンク"),
             )
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_3()
                     .child(
                         Input::new(&self.allowlist_input)
@@ -92,24 +111,39 @@ impl Workspace {
             .when_some(self.allowlist_error, |e, message| {
                 e.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(12.))
                         .text_color(rgb(if self.dark { 0xffb4ab } else { 0xaa3026 }))
                         .child(message),
                 )
             })
             .when(self.receive.read(cx).selected != 0, |e| {
-                e.child(self.note("登録した会話は、ミュート中も受信します。"))
+                e.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(self.note("登録した会話は、ミュート中も受信します。")),
+                )
             })
             .when(self.allowlist.is_empty(), |e| {
-                e.child(self.note("登録なし"))
+                e.child(div().w_full().min_w_0().child(self.note("登録なし")))
             })
             .children(self.allowlist.iter().map(|id| {
                 let channel = id.clone();
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_3()
                     .justify_between()
                     .py_1()
-                    .child(div().min_w_0().text_size(px(13.)).child(id.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .child(id.clone()),
+                    )
                     .child(
                         Button::new(SharedString::from(format!("remove-channel-{id}")))
                             .ghost()

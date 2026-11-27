@@ -166,6 +166,9 @@ fn trusted_gateway(raw: &str) -> Option<String> {
     Some(url.into())
 }
 async fn gateway_url(http: &Client, token: &str) -> Result<String, Failure> {
+    if cfg!(test) {
+        return Err(Failure::Retry(IO_TIMEOUT));
+    }
     let mut authorization =
         HeaderValue::from_str(&format!("Bot {token}")).map_err(|_| Failure::Fatal)?;
     authorization.set_sensitive(true);
@@ -271,6 +274,9 @@ async fn connection(
     control: &ReceiveControl,
     session: &mut Session,
 ) -> Result<(), Failure> {
+    if cfg!(test) && !url.starts_with("ws://127.0.0.1:") {
+        return Err(Failure::Fatal);
+    }
     let websocket = WebSocketConfig::default()
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));

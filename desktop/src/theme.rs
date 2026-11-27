@@ -1,9 +1,5 @@
 use gpui::{App, Window, rgb};
 use gpui_component::{Theme, ThemeMode};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-/// 案B（ステータス）の純黒／純白パレットを使うか。起動時に一度だけ設定する。
-pub static B_LOOK: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -26,45 +22,6 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(dark: bool) -> Self {
-        if B_LOOK.load(Ordering::Relaxed) {
-            return if dark {
-                Self {
-                    canvas: 0x000000,
-                    surface: 0x0d0d0d,
-                    hover: 0x1a1a1a,
-                    text: 0xf2f2f2,
-                    muted: 0xa6a6a6,
-                    line: 0x262626,
-                    input: 0x6a6a6a,
-                    control: 0x141414,
-                    popover: 0x111111,
-                    blue: 0x7fb0ff,
-                    slider: 0x5f8fdf,
-                    on_blue: 0x000000,
-                    brand: 0x3564df,
-                    brand_edge: 0x5078e4,
-                    good: 0x7fd4a6,
-                }
-            } else {
-                Self {
-                    canvas: 0xffffff,
-                    surface: 0xffffff,
-                    hover: 0xf0f0f0,
-                    text: 0x111111,
-                    muted: 0x595959,
-                    line: 0xe0e0e0,
-                    input: 0x8b8b8b,
-                    control: 0xffffff,
-                    popover: 0xffffff,
-                    blue: 0x2456c9,
-                    slider: 0x2456c9,
-                    on_blue: 0xffffff,
-                    brand: 0x3564df,
-                    brand_edge: 0x2c56c3,
-                    good: 0x23724e,
-                }
-            };
-        }
         if dark {
             Self {
                 canvas: 0x101010,

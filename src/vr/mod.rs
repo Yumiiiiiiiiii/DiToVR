@@ -4,21 +4,40 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, Receiver, Sender};
-use tokio::time::{interval, sleep, timeout, Instant};
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio::time::{interval, sleep, timeout, Instant, Interval, MissedTickBehavior};
+use tokio_tungstenite::{connect_async, tungstenite::protocol::Message, WebSocketStream};
+
+pub(crate) mod avatar;
+mod openvr;
+pub mod overlay_placement;
+pub mod overlay_present;
+pub mod overlay_queue;
+pub mod overlay_render;
+pub mod overlay_trace;
+pub mod routing;
+mod session_slots;
+pub mod settings_page;
+pub mod startup;
+pub mod supervisor;
+
+pub use openvr::{
+    DashboardEvent, DashboardEventSource, OpenVrDashboard, OpenVrOverlay, OverlayError,
+    OverlayTransform, TrackingOrigin,
+};
 
 const XSOVERLAY_WS_URL: &str = "ws://127.0.0.1:42070/?client=DiToVR";
 const SENDER_NAME: &str = "DiToVR";
 const QUEUE_CAPACITY: usize = 64;
-const MAX_ICON_BYTES: usize = 256 * 1024;
-const MAX_ICON_CACHE: usize = 64;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const XSOVERLAY_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
 /// XSOverlay loads custom Ogg clips through UnityWebRequest, which needs a URL.
 /// Keep the built-in sound names unchanged and escape local file paths as file URLs.
@@ -30,7 +49,7 @@ pub fn notification_audio_path(sound: &str) -> io::Result<String> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "通知音に使う Ogg ファイルを「参照」から選んでください。",
+            "通知音に使う Ogg ファイルを「ファイルを選ぶ」から選んでください。",
         ));
     }
     if !path
@@ -89,29 +108,69 @@ pub struct QueuedNotification {
     pub(crate) title: String,
     pub(crate) content: String,
     icon_url: String,
+    icon_fallback: String,
+    sender_name: Option<String>,
+    /// Which RPC field supplied `sender_name`. Traced instead of the name itself.
+    sender_source: &'static str,
+    /// Whether the raw title differed from the raw sender name before truncation.
+    distinct_title: bool,
+    avatar: Option<tokio::sync::watch::Receiver<avatar::Status>>,
+    avatar_cache_hit: bool,
+    avatar_deadline: Option<std::time::Instant>,
+    avatar_presented: bool,
+    avatar_refresh_skipped: bool,
     sound_path: String,
     sound_only: Arc<AtomicBool>,
     volume: f64,
-    duration: f64,
+    pub(crate) duration: f64,
     expires: Instant,
     gate: Option<crate::discord::receive::NotificationGate>,
     trace: Option<Trace>,
 }
 
 impl QueuedNotification {
+    fn same_card(&self, other: &Self) -> bool {
+        !self.sound_only.load(Ordering::SeqCst)
+            && !other.sound_only.load(Ordering::SeqCst)
+            && self.card_fields() == other.card_fields()
+    }
+
+    fn card_fields(&self) -> (&str, &str, &str, &str, u64, u64) {
+        (
+            &self.title,
+            &self.content,
+            &self.icon_url,
+            &self.sound_path,
+            self.volume.to_bits(),
+            self.duration.to_bits(),
+        )
+    }
+
     fn finish(&mut self, outcome: Outcome) {
         if let Some(trace) = self.trace.take() {
             trace.record(outcome);
         }
     }
-    /// Exercises queued policy and output constraints without network, file reads or playback.
-    pub fn validate_without_sending(mut self) {
-        if self.expires <= Instant::now() {
+    /// Recheck queued delivery after any work that can outlast the deadline or policy.
+    fn check_delivery(&mut self) -> bool {
+        self.check_delivery_at(Instant::now().into_std())
+    }
+
+    pub(super) fn check_delivery_at(&mut self, now: std::time::Instant) -> bool {
+        if self.expires.into_std() <= now {
             self.finish(Outcome::DropExpired);
-            return;
+            return false;
         }
         if !self.allowed() {
             self.finish(Outcome::DropPolicy);
+            return false;
+        }
+        true
+    }
+
+    /// Exercises queued policy and output constraints without network, file reads or playback.
+    pub fn validate_without_sending(mut self) {
+        if !self.check_delivery() {
             return;
         }
         // Diagnostics keep original MP3/WAV paths and deliberately skip conversion.
@@ -200,15 +259,28 @@ impl Drop for QueuedNotification {
     }
 }
 
+/// Trace value and precedence marker for a server nickname carried in the RPC event.
+pub(crate) const SENDER_SOURCE_RPC_MEMBER: &str = "rpc-member";
+
+/// Sender details used by the native card; XSOverlay keeps its title and icon URL.
+pub(crate) struct NativeSender<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) source: &'static str,
+    pub(crate) distinct_title: bool,
+    pub(crate) icon_fallback: Option<&'a str>,
+    pub(crate) bot: Option<avatar::BotRequest>,
+}
+
 #[derive(Clone)]
 pub struct XsOverlaySender {
     tx: Sender<QueuedNotification>,
-    http_client: Client,
+    avatar_cache: Option<Arc<avatar::AvatarCache>>,
     is_connected: Arc<AtomicBool>,
     sound_only: Arc<AtomicBool>,
     gate: Option<crate::discord::receive::NotificationGate>,
     trace: Option<Trace>,
     diagnostic_only: bool,
+    routing: Option<routing::OverlayRouting>,
 }
 
 impl XsOverlaySender {
@@ -241,41 +313,140 @@ impl XsOverlaySender {
         sender
     }
 
-    async fn get_base64_icon(&self, url: &str) -> String {
-        if !allowed_icon_url(url) {
+    async fn get_base64_icon(&self, url: &str, fallback: &str) -> String {
+        let Some((mut receiver, _)) = self
+            .avatar_cache
+            .as_ref()
+            .and_then(|cache| cache.request(url, fallback, None))
+        else {
             return String::new();
-        }
-        let fetch = async {
-            let mut response = self.http_client.get(url).send().await.ok()?;
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|size| size > MAX_ICON_BYTES as u64)
-                || !response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|h| h.to_str().ok())
-                    .is_some_and(|s| s.starts_with("image/"))
-            {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.ok()? {
-                if bytes.len() + chunk.len() > MAX_ICON_BYTES {
-                    return None;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if bytes.is_empty() {
-                return None;
-            }
-            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
         };
-        timeout(Duration::from_secs(1), fetch)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        // XSOverlay cannot replace an icon later, so its sender task keeps the
+        // previous one-second wait. RPC and the native card never wait here.
+        let _ = timeout(
+            Duration::from_secs(1),
+            receiver.wait_for(|status| !matches!(status, avatar::Status::Pending)),
+        )
+        .await;
+        let status = receiver.borrow().clone();
+        match status {
+            avatar::Status::Ready(profile) => profile.bytes.map_or_else(String::new, |bytes| {
+                base64::engine::general_purpose::STANDARD.encode(bytes.as_slice())
+            }),
+            avatar::Status::Pending | avatar::Status::Failed => String::new(),
+        }
+    }
+
+    /// Queue immediately. Icon downloads happen in the overlay task, not in RPC.
+    pub fn try_send_notification(
+        &self,
+        title: &str,
+        content: &str,
+        icon_url: Option<&str>,
+        sound_path: &str,
+        volume: f64,
+        duration: f64,
+    ) -> bool {
+        self.try_send_with_sender(title, content, icon_url, sound_path, volume, duration, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_send_with_sender(
+        &self,
+        title: &str,
+        content: &str,
+        icon_url: Option<&str>,
+        sound_path: &str,
+        volume: f64,
+        duration: f64,
+        native_sender: Option<NativeSender<'_>>,
+    ) -> bool {
+        let (sender_name, sender_source, distinct_title, icon_fallback, bot) = match native_sender {
+            Some(sender) => (
+                Some(sender.name),
+                sender.source,
+                sender.distinct_title,
+                sender.icon_fallback,
+                sender.bot,
+            ),
+            None => (None, "none", false, None, None),
+        };
+        if self.gate.as_ref().is_some_and(|gate| !gate.allows()) {
+            self.record(Outcome::DropPolicy);
+            return false;
+        }
+        let selection = self.routing.as_ref().map(routing::OverlayRouting::borrow);
+        let expires = if let Some(queue) = selection
+            .as_deref()
+            .and_then(routing::Selection::native_queue)
+        {
+            Instant::from_std(queue.now() + Duration::from_secs(15))
+        } else {
+            Instant::now() + Duration::from_secs(15)
+        };
+        let mut notification = QueuedNotification {
+            title: title.into(),
+            content: content.into(),
+            icon_url: icon_url.unwrap_or("").into(),
+            icon_fallback: icon_fallback.unwrap_or("").into(),
+            sender_name: sender_name.map(str::to_owned),
+            sender_source,
+            distinct_title,
+            avatar: None,
+            avatar_cache_hit: false,
+            avatar_deadline: None,
+            avatar_presented: false,
+            avatar_refresh_skipped: false,
+            sound_path: sound_path.into(),
+            sound_only: self.sound_only.clone(),
+            volume,
+            duration,
+            expires,
+            gate: self.gate.clone(),
+            trace: self.trace.clone(),
+        };
+        let tx = if let Some(selection) = selection.as_deref() {
+            if let Some(queue) = selection.native_queue() {
+                if !self.sound_only_mode() {
+                    if let Some((receiver, cache_hit)) =
+                        self.avatar_cache.as_ref().and_then(|cache| {
+                            cache.request(&notification.icon_url, &notification.icon_fallback, bot)
+                        })
+                    {
+                        notification.avatar = Some(receiver);
+                        notification.avatar_cache_hit = cache_hit;
+                    }
+                }
+                return queue.enqueue(notification, || self.record(Outcome::Queued));
+            }
+            let Some(tx) = selection.ready_queue() else {
+                notification.finish(Outcome::DropNoOverlay);
+                if selection.xsoverlay_selected() {
+                    eprintln!("⚠️ XSOverlay 未接続のため通知を表示できませんでした。");
+                }
+                return false;
+            };
+            tx
+        } else if self.diagnostic_only || self.is_connected.load(Ordering::SeqCst) {
+            &self.tx
+        } else {
+            notification.finish(Outcome::DropNoOverlay);
+            eprintln!("⚠️ XSOverlay 未接続のため通知を表示できませんでした。");
+            return false;
+        };
+        let queued = match tx.try_reserve() {
+            Ok(permit) => {
+                self.record(Outcome::Queued);
+                permit.send(notification);
+                true
+            }
+            Err(_) => {
+                notification.finish(Outcome::DropFull);
+                eprintln!("⚠️ 通知キューが満杯、または送信タスクが終了しています。");
+                false
+            }
+        };
+        queued
     }
 
     /// Queue immediately. Icon downloads happen in the overlay task, not in RPC.
@@ -288,57 +459,39 @@ impl XsOverlaySender {
         volume: f64,
         duration: f64,
     ) -> bool {
-        if self.gate.as_ref().is_some_and(|gate| !gate.allows()) {
-            self.record(Outcome::DropPolicy);
-            return false;
-        }
-        if !self.diagnostic_only && !self.is_connected.load(Ordering::SeqCst) {
-            self.record(Outcome::DropNoOverlay);
-            eprintln!("⚠️ XSOverlay 未接続のため通知を表示できませんでした。");
-            return false;
-        }
-        let mut notification = QueuedNotification {
-            title: title.into(),
-            content: content.into(),
-            icon_url: icon_url.unwrap_or("").into(),
-            sound_path: sound_path.into(),
-            sound_only: self.sound_only.clone(),
+        self.try_send_notification(title, content, icon_url, sound_path, volume, duration)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_notification_with_sender(
+        &self,
+        title: &str,
+        content: &str,
+        icon_url: Option<&str>,
+        sound_path: &str,
+        volume: f64,
+        duration: f64,
+        native_sender: NativeSender<'_>,
+    ) -> bool {
+        self.try_send_with_sender(
+            title,
+            content,
+            icon_url,
+            sound_path,
             volume,
             duration,
-            expires: Instant::now() + Duration::from_secs(15),
-            gate: self.gate.clone(),
-            trace: self.trace.clone(),
-        };
-        match self.tx.try_reserve() {
-            Ok(permit) => {
-                self.record(Outcome::Queued);
-                permit.send(notification);
-                true
-            }
-            Err(_) => {
-                notification.finish(Outcome::DropFull);
-                eprintln!("⚠️ 通知キューが満杯、または送信タスクが終了しています。");
-                false
-            }
-        }
+            Some(native_sender),
+        )
     }
 }
 
+#[cfg(test)]
 fn allowed_icon_url(url: &str) -> bool {
-    reqwest::Url::parse(url).ok().is_some_and(|u| {
-        u.scheme() == "https"
-            && matches!(
-                u.host_str(),
-                Some("cdn.discordapp.com" | "media.discordapp.net")
-            )
-            && u.port().is_none()
-            && u.username().is_empty()
-            && u.password().is_none()
-    })
+    avatar::allowed(url)
 }
 
 pub fn create_xsoverlay_channel(
-    http_client: Client,
+    _http_client: Client,
     sound_only: Arc<AtomicBool>,
 ) -> (
     XsOverlaySender,
@@ -349,12 +502,13 @@ pub fn create_xsoverlay_channel(
     let is_connected = Arc::new(AtomicBool::new(false));
     let sender = XsOverlaySender {
         tx,
-        http_client,
+        avatar_cache: avatar::AvatarCache::new().ok(),
         is_connected: is_connected.clone(),
         sound_only,
         gate: None,
         trace: None,
         diagnostic_only: false,
+        routing: None,
     };
     (sender, rx, is_connected)
 }
@@ -388,24 +542,78 @@ pub async fn xsoverlay_loop(
     is_connected: Arc<AtomicBool>,
     sender: XsOverlaySender,
 ) {
+    if cfg!(test) {
+        let mut rx = rx;
+        while rx.recv().await.is_some() {}
+        return;
+    }
     xsoverlay_loop_at(rx, is_connected, sender, XSOVERLAY_WS_URL).await;
 }
 
+fn ping_interval() -> Interval {
+    let mut ping = interval(Duration::from_secs(10));
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ping
+}
+
+const BUILTIN_SOUND_TTL: Duration = Duration::from_secs(3 * 60);
+
+async fn cached_builtin_sound(
+    sounds: &mut HashMap<String, (std::path::PathBuf, Instant)>,
+    name: &str,
+    lookup: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> Option<String> {
+    let cached = sounds
+        .remove(name)
+        .filter(|(_, expires)| Instant::now() < *expires);
+    let (path, expires) = tokio::task::spawn_blocking(move || {
+        if let Some((path, expires)) = cached.filter(|(path, _)| path.is_file()) {
+            return Some((path, Some(expires)));
+        }
+        lookup().map(|path| (path, None))
+    })
+    .await
+    .ok()??;
+    let result = path.to_string_lossy().into_owned();
+    sounds.insert(
+        name.to_owned(),
+        (
+            path,
+            expires.unwrap_or_else(|| Instant::now() + BUILTIN_SOUND_TTL),
+        ),
+    );
+    Some(result)
+}
+
 async fn xsoverlay_loop_at(
-    mut rx: Receiver<QueuedNotification>,
+    rx: Receiver<QueuedNotification>,
     is_connected: Arc<AtomicBool>,
     sender: XsOverlaySender,
     url: &str,
 ) {
+    xsoverlay_loop_with(rx, is_connected, sender, || async {
+        connect_async(url).await.map(|(stream, _)| stream)
+    })
+    .await;
+}
+
+async fn xsoverlay_loop_with<S, F>(
+    mut rx: Receiver<QueuedNotification>,
+    is_connected: Arc<AtomicBool>,
+    sender: XsOverlaySender,
+    mut connect: impl FnMut() -> F,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = Result<WebSocketStream<S>, tokio_tungstenite::tungstenite::Error>>,
+{
     let _guard = ConnectionGuard(is_connected.clone());
     // 受信側は自分用の送信側を持つと、外部の送信側が全て閉じても終了できない。
     // 接続通知は弱い参照から一時的に送信側を作って送る。
     let notice_queue = sender.tx.downgrade();
     let sender = sender.detached_from_queue();
-    let mut icon_cache = HashMap::<String, String>::new();
     loop {
-        match timeout(SEND_TIMEOUT, connect_async(url)).await {
-            Ok(Ok((ws_stream, _))) => {
+        match timeout(SEND_TIMEOUT, connect()).await {
+            Ok(Ok(ws_stream)) => {
                 is_connected.store(true, Ordering::SeqCst);
                 println!("✅ [XSOverlay] 接続しました。Discord の接続状態は別途表示されます。");
                 if !sender.sound_only_mode() {
@@ -425,39 +633,39 @@ async fn xsoverlay_loop_at(
                     }
                 }
                 let (mut ws_tx, mut ws_rx) = ws_stream.split();
-                let mut ping_interval = interval(Duration::from_secs(10));
+                let mut ping_interval = ping_interval();
+                // A new connection may belong to a restarted or relocated XSOverlay.
+                let mut builtin_sounds = HashMap::new();
                 loop {
                     tokio::select! {
                         queued = rx.recv() => {
                             let Some(mut notification) = queued else { return };
-                            if notification.expires <= Instant::now() { notification.finish(Outcome::DropExpired); continue; }
-                            if !notification.allowed() { notification.finish(Outcome::DropPolicy); continue; }
-                            let icon = if sender.sound_only_mode() { String::new() } else if let Some(cached) = icon_cache.get(&notification.icon_url) {
-                                cached.clone()
-                            } else {
-                                let icon = sender.get_base64_icon(&notification.icon_url).await;
-                                if !icon.is_empty() {
-                                    if icon_cache.len() >= MAX_ICON_CACHE { icon_cache.clear(); }
-                                    icon_cache.insert(notification.icon_url.clone(), icon.clone());
-                                }
-                                icon
-                            };
+                            if !notification.check_delivery() { continue; }
+                            let icon = if sender.sound_only_mode() { String::new() } else { sender.get_base64_icon(&notification.icon_url, &notification.icon_fallback).await };
                             // The user may switch modes during an icon download.
-                            if notification.expires <= Instant::now() { notification.finish(Outcome::DropExpired); continue; }
-                            if !notification.allowed() { notification.finish(Outcome::DropPolicy); continue; }
-                            let sound_only = sender.sound_only_mode();
+                            if !notification.check_delivery() { continue; }
+                            let mut sound_only = sender.sound_only_mode();
                             if sound_only {
                                 if notification.sound_path.is_empty() || notification.volume <= 0.0 {
                                     notification.finish(Outcome::DropInvalid);
                                     continue;
                                 }
                                 if matches!(notification.sound_path.as_str(), "default" | "error" | "warning") {
-                                    let Some(path) = crate::system::xsoverlay_sound_file(&notification.sound_path) else {
-                                        eprintln!("⚠️ XSOverlay の標準音を読み込めません。通知音のファイルを選んでください。");
-                                        notification.finish(Outcome::DropInvalid);
-                                        continue;
-                                    };
-                                    notification.sound_path = path.to_string_lossy().into();
+                                    let sound = notification.sound_path.clone();
+                                    let path = cached_builtin_sound(&mut builtin_sounds, &notification.sound_path, move || {
+                                        crate::system::xsoverlay_sound_file(&sound)
+                                    }).await;
+                                    if !notification.check_delivery() { continue; }
+                                    // Use the original sound name if visual notifications were enabled during lookup.
+                                    sound_only = sender.sound_only_mode();
+                                    if sound_only {
+                                        let Some(path) = path else {
+                                            eprintln!("⚠️ XSOverlay の標準音を読み込めません。通知音のファイルを選んでください。");
+                                            notification.finish(Outcome::DropInvalid);
+                                            continue;
+                                        };
+                                        notification.sound_path = path;
+                                    }
                                 }
                             }
                             let Ok(json) = notification.to_json_for_mode(&icon, sound_only) else { notification.finish(Outcome::DropInvalid); continue };
@@ -489,7 +697,10 @@ async fn xsoverlay_loop_at(
                     }
                 }
                 is_connected.store(false, Ordering::SeqCst);
-                eprintln!("⚠️ [XSOverlay] 切断されました。3 秒後に再接続します。");
+                eprintln!(
+                    "⚠️ [XSOverlay] 切断されました。{} 秒後に再接続します。",
+                    XSOVERLAY_RECONNECT_DELAY.as_secs()
+                );
             }
             _ => {
                 is_connected.store(false, Ordering::SeqCst);
@@ -503,13 +714,94 @@ async fn xsoverlay_loop_at(
         if rx.is_closed() {
             return; // 送信側が全て閉じたので、再接続を続ける意味がない。
         }
-        sleep(Duration::from_secs(3)).await;
+        sleep(XSOVERLAY_RECONNECT_DELAY).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replacement_notifier_uses_new_sound_volume_and_timeout_with_retained_sender() {
+        let (sender, mut rx) =
+            create_diagnostic_channel(Client::new(), Arc::new(AtomicBool::new(false)));
+        let old = crate::config::Config {
+            notification_sound: "default".into(),
+            notification_volume: 0.2,
+            notification_timeout: 3.0,
+            ..Default::default()
+        };
+        let mut notifier =
+            crate::discord::notifier::DiscordRPCNotifier::new(old, sender.clone(), Client::new());
+        notifier.inject_test_notification(false, "123").await;
+        let first = rx.recv().await.unwrap();
+        assert_eq!(
+            (first.sound_path.as_str(), first.volume, first.duration),
+            ("default", 0.2, 3.0)
+        );
+        let next = crate::config::Config {
+            notification_sound: "message".into(),
+            notification_volume: 0.43,
+            notification_timeout: 8.0,
+            ..Default::default()
+        };
+        let mut replacement =
+            crate::discord::notifier::DiscordRPCNotifier::new(next, sender, Client::new());
+        replacement.inject_test_notification(false, "123").await;
+        let second = rx.recv().await.unwrap();
+        assert_eq!(
+            (second.sound_path.as_str(), second.volume, second.duration),
+            ("message", 0.43, 8.0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_waits_a_full_interval_after_a_missed_tick() {
+        let mut ping = ping_interval();
+        ping.tick().await;
+        tokio::time::advance(Duration::from_secs(35)).await;
+        ping.tick().await;
+        let resumed = Instant::now();
+        assert_eq!(ping.tick().await - resumed, Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn built_in_sound_lookup_retries_misses_and_refreshes_expired_or_removed_files() {
+        let root = std::env::temp_dir().join(format!("ditovr-sound-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let old = root.join("old.ogg");
+        let new = root.join("new.ogg");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let mut sounds = HashMap::new();
+        assert_eq!(
+            cached_builtin_sound(&mut sounds, "default", || None).await,
+            None
+        );
+        let first = old.clone();
+        let default = cached_builtin_sound(&mut sounds, "default", move || Some(first)).await;
+        assert_eq!(default, Some(old.to_string_lossy().into_owned()));
+        tokio::time::advance(BUILTIN_SOUND_TTL - Duration::from_secs(1)).await;
+        assert_eq!(
+            cached_builtin_sound(&mut sounds, "default", || panic!("cache should be valid")).await,
+            default
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let replacement = new.clone();
+        assert_eq!(
+            cached_builtin_sound(&mut sounds, "default", move || Some(replacement)).await,
+            Some(new.to_string_lossy().into_owned())
+        );
+        std::fs::remove_file(&new).unwrap();
+        let fallback = old.clone();
+        assert_eq!(
+            cached_builtin_sound(&mut sounds, "default", move || Some(fallback)).await,
+            default
+        );
+        std::fs::remove_file(old).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     use crate::diagnostics::{Diagnostics, Source};
 
     #[tokio::test]
@@ -556,19 +848,17 @@ mod tests {
         peer.abort();
 
         // 接続できない間（再接続待ち）でも、送信側が全て閉じていれば終了する。
-        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_address = unused.local_addr().unwrap();
-        drop(unused);
         let (sender, rx, connected) =
             create_xsoverlay_channel(Client::new(), Arc::new(AtomicBool::new(false)));
         let loop_sender = sender.clone();
         let task = tokio::spawn(async move {
-            xsoverlay_loop_at(
-                rx,
-                connected,
-                loop_sender,
-                &format!("ws://{closed_address}"),
-            )
+            xsoverlay_loop_with(rx, connected, loop_sender, || async {
+                Err::<WebSocketStream<tokio::io::DuplexStream>, _>(
+                    tokio_tungstenite::tungstenite::Error::Io(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionRefused,
+                    )),
+                )
+            })
             .await;
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -801,6 +1091,15 @@ mod tests {
         ] {
             assert!(notification_audio_path(path).is_err());
         }
+    }
+
+    #[test]
+    fn relative_notification_audio_path_error_names_the_file_picker() {
+        let error = notification_audio_path("relative.ogg")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ファイルを選ぶ"));
+        assert!(!error.contains("参照"));
     }
 
     #[tokio::test]

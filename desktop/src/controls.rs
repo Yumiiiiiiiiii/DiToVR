@@ -358,6 +358,17 @@ impl Select {
         self
     }
 }
+// taffy 0.9's compute_block_layout calls perform_child_layout even under
+// RunMode::ComputeSize, overwriting auto-height Block children to intrinsic
+// width when sibling text wraps. Use Flex column containers instead.
+pub(crate) fn select_container() -> Div {
+    div().flex().flex_col().w_full().min_w_0()
+}
+
+pub(crate) fn choice_container() -> Div {
+    div().flex().flex_col().relative().w_full().min_w_0()
+}
+
 impl RenderOnce for Select {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = self.state.clone();
@@ -369,8 +380,7 @@ impl RenderOnce for Select {
                 }
             }
         });
-        div()
-            .w_full()
+        select_container()
             .when(self.disabled, |e| e.opacity(0.45))
             .when(self.disabled, |e| {
                 e.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
@@ -391,10 +401,8 @@ impl Render for Choice {
             window.request_animation_frame();
         }
         let focus = self.focus.clone();
-        div()
+        choice_container()
             .id("choice")
-            .relative()
-            .w_full()
             .when(!self.disabled, |e| {
                 e.track_focus(&focus.clone().tab_index(0).tab_stop(true))
             })
@@ -449,6 +457,7 @@ impl Render for Choice {
                     .id("trigger")
                     .h(px(40.))
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()

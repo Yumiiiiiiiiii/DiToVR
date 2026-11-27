@@ -106,7 +106,7 @@ pub(super) fn needs_protection(config: &Value) -> bool {
 }
 
 /// Write alongside the original, flush, then atomically replace it on Windows.
-pub(super) fn atomic_write(path: &Path, content: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> io::Result<()> {
     let temp = path.with_file_name(format!(".config-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new()

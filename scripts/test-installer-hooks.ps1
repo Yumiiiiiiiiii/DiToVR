@@ -1,9 +1,24 @@
 param(
+    [switch]$StaticOnly,
     [string]$Makensis = $(if (Get-Command makensis -ErrorAction SilentlyContinue) { (Get-Command makensis).Source } elseif (Test-Path 'C:/Program Files (x86)/NSIS/makensis.exe') { 'C:/Program Files (x86)/NSIS/makensis.exe' } else { Join-Path $env:LOCALAPPDATA 'tauri/NSIS/makensis.exe' })
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
+$installer = Get-Content -LiteralPath (Join-Path $repoRoot 'desktop/installer/DiToVR.nsi') -Encoding UTF8
+$expectedCommands = @(
+    'nsExec::ExecToStack ''"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\tasklist.exe" /NH /FI "IMAGENAME eq DiToVR.exe" | "$SYSDIR\find.exe" /I "DiToVR.exe""''',
+    'nsExec::Exec ''"$SYSDIR\taskkill.exe" /F /IM DiToVR.exe''',
+    'nsExec::Exec ''"$SYSDIR\taskkill.exe" /F /IM discord_To_VR.exe''',
+    'nsExec::Exec ''"$SYSDIR\taskkill.exe" /F /IM DiToVR.exe'''
+)
+$actualCommands = @($installer | Where-Object { $_ -match '^\s*nsExec::' } | ForEach-Object { $_.Trim() })
+if ($actualCommands.Count -ne $expectedCommands.Count) { throw 'Unexpected number of nsExec calls; review their absolute executable paths.' }
+for ($i = 0; $i -lt $expectedCommands.Count; $i++) {
+    if ($actualCommands[$i] -cne $expectedCommands[$i]) { throw "Unexpected nsExec command at index $i; review its absolute executable paths." }
+}
+Write-Host 'Installer nsExec absolute paths passed.'
+if ($StaticOnly) { return }
 if (!(Test-Path -LiteralPath $Makensis -PathType Leaf)) {
     throw 'NSIS (makensis) is required. Install NSIS or specify -Makensis.'
 }

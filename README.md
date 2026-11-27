@@ -15,7 +15,13 @@ Microsoft Store 版を公開しました。Store 版の更新は Microsoft Store
 ![通知の設定画面（ライト）。通知の届け方、受信する通知、通知音とテストを設定できます](docs/images/light-notify.png)
 ![通知の設定画面（ダーク）](docs/images/dark-notify.png)
 
-この README は v0.4.2 を紹介します。**v0.4.1 をお使いの GitHub・BOOTH 版は、自動更新が完了しない場合があります。その場合は、最新のインストーラー（`DiToVR_0.4.2_x64-setup.exe`）を手動で実行してください。設定と認証情報は引き継がれます。Microsoft Store 版は Store が更新します。** v0.4.0 から、画面を Rust のネイティブ UI（GPUI）に作り直しました。画像はダミー情報のプレビューです（`--ui-preview`）。GitHub 版・Store 版ともに DiToVR の名称を使用します。0.2.1 以前の配布ファイルには旧名称が残ります。
+この README の配布版の案内は v0.4.2 を対象とします。以下の「開発中の VR 機能」は作業ツリーの実装で、配布済み版への提供を意味しません。**v0.4.1 をお使いの GitHub・BOOTH 版は、自動更新が完了しない場合があります。その場合は、最新のインストーラー（`DiToVR_0.4.2_x64-setup.exe`）を手動で実行してください。設定と認証情報は引き継がれます。Microsoft Store 版は Store が更新します。** v0.4.0 から、画面を Rust のネイティブ UI（GPUI）に作り直しました。画像はダミー情報のプレビューです（`--ui-preview`）。GitHub 版・Store 版ともに DiToVR の名称を使用します。0.2.1 以前の配布ファイルには旧名称が残ります。
+
+## 開発中の VR 機能
+
+作業ツリーには、独自オーバーレイと XSOverlay の選択、自動選択、通知を表示しない設定、SteamVR Dashboard の設定ページ、XSOverlay の自動復旧と SteamVR 起動登録があります。起動登録は Microsoft Store 版では利用できません。Dashboard の保存応答を待っている間は操作が制限され、10秒で解除されます。競合に関する[既知課題](.ai-collab/reports/known-issues-vrsettings-races.md)は保留中です。[操作ガイド](docs/UI_GUIDE.md#開発中の-vr-設定)も参照してください。
+
+これらの機能は SteamVR・HMD 実機、インストーラーの E2E、Store 実機では未検証です。
 
 ## こんなときに使えます
 
@@ -76,7 +82,7 @@ Microsoft Store から入れた場合は、Store のアプリ自動更新を使�
 
 ### XSOverlay を起動せず、受信を確かめる
 
-`-debug` を付けて起動すると、Discord の受信診断をアプリ内で確認できます。XSOverlay・SteamVR は不要で、VR への通知は送りません。
+`--debug`（`-debug` も可）を付けて起動すると、Discord デスクトップアプリへの RPC 接続を使った受信診断をアプリ内で確認できます。受信モードが Auto の場合は Bot でプレゼンスも確認します。XSOverlay・SteamVR は不要で、VR への通知は送りません。
 
 ```powershell
 .\DiToVR.exe -debug

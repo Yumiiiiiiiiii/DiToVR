@@ -50,6 +50,8 @@ pub struct UpdateStatus {
     pub total: Option<u64>,
     pub checked_at_ms: Option<u64>,
     pub message: Option<String>,
+    /// 適用の段階（待機・適用中）で失敗した回数。画面が状態を取りこぼしても、未表示の失敗を一度だけ通知できる。
+    pub apply_failures: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,26 +83,36 @@ pub struct Release {
 pub trait Host: Send + Sync + 'static {
     /// 設定の編集と排他的に「適用中」を予約し、受信を止める。予約できない間は false。
     /// 予約は `cancel`（中止・失敗）までか、アプリの終了まで保持する。
-    fn prepare(&self) -> bool;
+    fn prepare(&self) -> Result<bool, &'static str>;
     /// インストーラーの起動直前の確定。編集が始まっていて予約が取り消されたときは false。
     fn commit(&self) -> bool {
         true
     }
-    fn cancel(&self);
+    /// 予約を解放し、止めていた受信を更新前の状態に戻す。戻せたら（戻す必要が無い場合を含む）true。
+    fn cancel(&self) -> bool;
+    /// インストーラー起動成功後、プロセス終了前にアプリ側のリソースを解放する。
+    fn cleanup_before_exit(&self) {}
 }
 
-/// 設定の編集と更新の適用を排他にする状態。画面（UIスレッド）と更新タスクが共有する。
+#[derive(Default)]
+struct GateState {
+    phase: u8,
+    desktop_editing: bool,
+    vr_editing: bool,
+}
+
+/// 設定の編集と更新の適用を排他にする状態。画面（UIスレッド）、VR 側編集、更新タスクが共有する。
 ///
-/// 空き → 編集中（画面が公開）／予約済み（更新が予約）→ 確定要求 → 確定（インストーラー起動の直前）。
-/// - 更新は編集中でなければ `try_reserve` で予約する。予約中に画面が編集を公開すると、画面が予約を
-///   取り消し（編集中へ戻す）、更新は確定できずに待ち直す。ユーザーの編集が常に優先される。
+/// 空き → 編集中（画面または VR 側が公開）／予約済み（更新が予約）→ 確定要求 → 確定（インストーラー起動の直前）。
+/// - 更新は編集中でなければ `try_reserve` で予約する。予約中に画面または VR 側が編集を公開すると、
+///   予約を取り消し（編集中へ戻す）、更新は確定できずに待ち直す。ユーザーの編集が常に優先される。
 /// - 確定は更新が `request_commit` で要求し、**入力を変更するのと同じUIスレッド**が、その時点の
 ///   最新の編集状態を見て `publish_editing` の中で決める。入力の変更と確定の判断が同じスレッドで
 ///   直列になるため、「入力したのに公開前に確定される」競合は起きない。
 /// - 確定後は編集の公開で取り消せない。確定からプロセスの終了までは、インストーラーの起動だけで、
 ///   ごくわずかな時間である。
 #[derive(Default)]
-pub struct UpdateGate(std::sync::atomic::AtomicU8);
+pub struct UpdateGate(Mutex<GateState>);
 
 impl UpdateGate {
     const IDLE: u8 = 0;
@@ -109,56 +121,105 @@ impl UpdateGate {
     const REQUESTED: u8 = 3;
     const COMMITTED: u8 = 4;
 
-    fn swap(&self, from: u8, to: u8) -> bool {
-        self.0
-            .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+
     /// 画面（UIスレッド）が、最新の編集状態（未保存の入力があるか）を渡して呼ぶ。
     /// 更新が確定済み（取り消せない）なら true を返す。
     pub fn publish_editing(&self, editing: bool) -> bool {
-        loop {
-            let current = self.0.load(Ordering::SeqCst);
-            let next = match (current, editing) {
-                (Self::COMMITTED, _) => return true,
-                // 確定の判断は、入力を変更する側（UIスレッド）が最新の状態で行う。
-                (Self::REQUESTED, false) => {
-                    if self.swap(current, Self::COMMITTED) {
-                        return true;
-                    }
-                    continue;
-                }
-                (Self::REQUESTED | Self::RESERVED, true) | (Self::IDLE, true) => Self::EDITING,
-                (Self::EDITING, false) => Self::IDLE,
-                _ => return false,
-            };
-            if self.swap(current, next) {
-                return false;
+        let mut g = self.lock();
+        if g.phase == Self::COMMITTED {
+            return true;
+        }
+        g.desktop_editing = editing;
+        let any_editing = g.desktop_editing || g.vr_editing;
+        match (g.phase, any_editing) {
+            // 確定の判断は、入力を変更する側（UIスレッド）が最新の状態で行う。
+            (Self::REQUESTED, false) => {
+                g.phase = Self::COMMITTED;
+                true
             }
+            (Self::IDLE | Self::RESERVED | Self::REQUESTED, true) => {
+                g.phase = Self::EDITING;
+                false
+            }
+            (Self::EDITING, false) => {
+                g.phase = Self::IDLE;
+                false
+            }
+            _ => false,
         }
     }
+
+    /// VR 側の未保存編集状態を反映する。更新が確定済みなら true を返す。
+    /// 確定（REQUESTED → COMMITTED）は常に UI スレッドの `publish_editing` に委ねる。
+    pub fn set_vr_editing(&self, editing: bool) -> bool {
+        let mut g = self.lock();
+        if g.phase == Self::COMMITTED {
+            return true;
+        }
+        g.vr_editing = editing;
+        let any_editing = g.desktop_editing || g.vr_editing;
+        match (g.phase, any_editing) {
+            (Self::IDLE | Self::RESERVED | Self::REQUESTED, true) => {
+                g.phase = Self::EDITING;
+            }
+            (Self::EDITING, false) => {
+                g.phase = Self::IDLE;
+            }
+            _ => {}
+        }
+        false
+    }
+
     /// 編集中でなければ適用を予約する。
     pub fn try_reserve(&self) -> bool {
-        self.swap(Self::IDLE, Self::RESERVED)
+        let mut g = self.lock();
+        if g.phase == Self::IDLE && !g.desktop_editing && !g.vr_editing {
+            g.phase = Self::RESERVED;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_committed(&self) -> bool {
+        self.lock().phase == Self::COMMITTED
     }
     /// 確定を要求する。画面が確定するか、編集を優先して取り消すまで待つ（更新側のスレッドで呼ぶ）。
     /// 確定できたら true。編集が始まった・時間内に画面が応答しなかったときは false。
     pub fn commit(&self, timeout: Duration) -> bool {
-        if !self.swap(Self::RESERVED, Self::REQUESTED) {
+        if !self.request_commit() {
             return false;
         }
+        self.wait_for_commit(timeout)
+    }
+
+    fn request_commit(&self) -> bool {
+        let mut g = self.lock();
+        if g.phase == Self::RESERVED && !g.desktop_editing && !g.vr_editing {
+            g.phase = Self::REQUESTED;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_for_commit(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            match self.0.load(Ordering::SeqCst) {
+            let mut g = self.lock();
+            match g.phase {
                 Self::COMMITTED => return true,
                 Self::REQUESTED if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20))
+                    drop(g);
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 // 画面が応答しない間は確定しない（予約に戻して待ち直す）。
                 Self::REQUESTED => {
-                    if self.swap(Self::REQUESTED, Self::RESERVED) {
-                        return false;
-                    }
+                    g.phase = Self::RESERVED;
+                    return false;
                 }
                 _ => return false,
             }
@@ -166,10 +227,13 @@ impl UpdateGate {
     }
     /// 中止・失敗のとき。編集中へ戻された状態は変えない。
     pub fn release(&self) {
-        for from in [Self::RESERVED, Self::REQUESTED, Self::COMMITTED] {
-            if self.swap(from, Self::IDLE) {
-                return;
-            }
+        let mut g = self.lock();
+        if matches!(g.phase, Self::RESERVED | Self::REQUESTED | Self::COMMITTED) {
+            g.phase = if g.desktop_editing || g.vr_editing {
+                Self::EDITING
+            } else {
+                Self::IDLE
+            };
         }
     }
 }
@@ -217,10 +281,15 @@ pub fn store_managed() -> bool {
 }
 
 impl Updater {
-    pub fn new(path: PathBuf, preview: bool, debug: bool) -> Self {
+    pub fn new(path: PathBuf, preview: bool, debug: bool) -> Result<Self, String> {
         Self::with(path, preview, debug, store_managed())
     }
-    fn with(path: PathBuf, preview: bool, debug: bool, store_managed: bool) -> Self {
+    fn with(
+        path: PathBuf,
+        preview: bool,
+        debug: bool,
+        store_managed: bool,
+    ) -> Result<Self, String> {
         let network_enabled = !store_managed && !preview && !debug && !cfg!(debug_assertions);
         let (auto_update, problem) = if store_managed {
             (false, None)
@@ -257,8 +326,8 @@ impl Updater {
             .worker_threads(1)
             .enable_all()
             .build()
-            .expect("更新処理を開始できません。");
-        Self {
+            .map_err(|_| "更新処理を開始できません。")?;
+        Ok(Self {
             status: Arc::new(Mutex::new(UpdateStatus {
                 current_version: env!("CARGO_PKG_VERSION").into(),
                 store_managed,
@@ -273,13 +342,14 @@ impl Updater {
                 total: None,
                 checked_at_ms: None,
                 message: problem,
+                apply_failures: 0,
             })),
             busy: Arc::new(AtomicBool::new(false)),
             write: Arc::new(Mutex::new(())),
             path: Arc::new(path),
             network_enabled,
             executor: Arc::new(executor),
-        }
+        })
     }
     fn mutate(&self, action: impl FnOnce(&mut UpdateStatus)) {
         action(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()));
@@ -306,6 +376,15 @@ impl Updater {
             s.message = Some(message.into());
         });
     }
+    /// 適用の段階での失敗。状態・文言・回数を一度に更新して返す（そのまま `Err` にできる）。
+    fn apply_failed(&self, message: &str) -> String {
+        self.mutate(|s| {
+            s.phase = Phase::Error;
+            s.message = Some(message.into());
+            s.apply_failures += 1;
+        });
+        message.into()
+    }
     pub fn set_auto_update(&self, enabled: bool) -> Result<(), String> {
         if self.snapshot().store_managed {
             return Err("更新の設定は Microsoft Store で変更してください。".into());
@@ -318,14 +397,11 @@ impl Updater {
             let bytes = serde_json::to_vec_pretty(&Preferences {
                 auto_update: enabled,
             })
-            .unwrap();
-            let temporary = self.path.with_extension("updates.tmp");
+            .map_err(|_| "更新設定を保存できませんでした。".to_string())?;
             // 秘密情報を含まない1項目の設定。config.jsonには触れない。
-            std::fs::write(&temporary, bytes)
-                .and_then(|_| replace_file(&temporary, &self.path))
-                .map_err(|_| {
-                    "更新設定を保存できませんでした。保存先を確認してください。".to_string()
-                })?;
+            ditovr_core::config::write_generated_file(&self.path, &bytes).map_err(|_| {
+                "更新設定を保存できませんでした。保存先を確認してください。".to_string()
+            })?;
         }
         self.mutate(|s| s.auto_update = enabled);
         Ok(())
@@ -403,9 +479,6 @@ impl Updater {
                 return Ok(());
             }
         };
-        if !allowed_download(&release.url) {
-            return Err("更新ファイルの配布先が正しくないため適用しませんでした。".into());
-        }
         self.mutate(|s| {
             s.phase = Phase::Available;
             s.version = Some(release.version.clone());
@@ -440,8 +513,13 @@ impl Updater {
                     self.mutate(|s| s.phase = Phase::Available);
                     return Ok(());
                 }
-                if call_host(&host, |h| h.prepare()).await.unwrap_or(false) {
-                    break;
+                match call_host(&host, |h| h.prepare()).await {
+                    Some(Ok(true)) => break,
+                    Some(Err(message)) => {
+                        let _ = call_host(&host, |h| h.cancel()).await;
+                        return Err(self.apply_failed(message));
+                    }
+                    _ => {}
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -458,23 +536,36 @@ impl Updater {
                 enabled
             };
             if !apply {
-                call_host(&host, |h| h.cancel()).await;
+                if !call_host(&host, |h| h.cancel()).await.unwrap_or(false) {
+                    return Err(self.apply_failed(RESUME_FAILED));
+                }
                 return Ok(());
             }
             if call_host(&host, |h| h.commit()).await.unwrap_or(false) {
                 break;
             }
             // 予約中に設定の編集が始まった。編集を優先し、受信を戻して適用を待ち直す。
-            call_host(&host, |h| h.cancel()).await;
+            if !call_host(&host, |h| h.cancel()).await.unwrap_or(false) {
+                return Err(self.apply_failed(RESUME_FAILED));
+            }
             self.mutate(|s| s.phase = Phase::Waiting);
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        let launched = tokio::task::spawn_blocking(move || launch_staged(&staged)).await;
+        let launch_host = host.clone();
+        let launched = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            launch_staged(&staged)?;
+            launch_host.cleanup_before_exit();
+            // Preserve the running installer. Drop removes staging only on cancellation or failure.
+            std::process::exit(0);
+        })
+        .await;
         if !matches!(launched, Ok(Ok(()))) {
-            call_host(&host, |h| h.cancel()).await;
-            return Err(
-                "更新インストーラーを起動できませんでした。通知の受信を再開しました。".into(),
-            );
+            let restored = call_host(&host, |h| h.cancel()).await.unwrap_or(false);
+            return Err(self.apply_failed(if restored {
+                "更新インストーラーを起動できませんでした。通知の受信は更新前の状態に戻しました。"
+            } else {
+                "更新インストーラーを起動できませんでした。通知の受信を戻せなかったため、接続を開始してください。"
+            }));
         }
         Ok(())
     }
@@ -486,6 +577,8 @@ pub async fn fetch_release(
     endpoints: &[&str],
     current: &str,
 ) -> Result<Option<Release>, String> {
+    // 「未公開」と言ってよいのは、すべての取得先が 404 のときだけ。通信失敗、5xx、壊れた応答は
+    // 次の取得先を試し、全部だめなら「確認できなかった」と伝える。
     let mut missing = true;
     for endpoint in endpoints {
         let response = match client.get(*endpoint).send().await {
@@ -496,22 +589,40 @@ pub async fn fetch_release(
             }
         };
         if !response.status().is_success() {
+            if response.status() != reqwest::StatusCode::NOT_FOUND {
+                missing = false;
+            }
             continue;
         }
-        let body = read_limited(response, MAX_FEED_BYTES, |_, _| {})
-            .await
-            .map_err(|_| "更新情報を読めませんでした。".to_string())?;
-        let feed: Feed = serde_json::from_slice(&body)
-            .map_err(|_| "更新情報を読めませんでした。".to_string())?;
-        if !is_newer(&feed.version, current)? {
+        let Ok(body) = read_limited(response, MAX_FEED_BYTES, |_, _| {}).await else {
+            missing = false;
+            continue;
+        };
+        let Ok(feed) = serde_json::from_slice::<Feed>(&body) else {
+            missing = false;
+            continue;
+        };
+        // 読めても内容が使えない取得先は、壊れた応答として扱い、
+        // 次の取得先を試す。署名とサイズの検証は、ダウンロード後に従来どおり行う。
+        let Ok(newer) = is_newer(&feed.version, current) else {
+            missing = false;
+            continue;
+        };
+        if !newer {
             return Ok(None);
         }
-        let platform = feed
-            .platforms
-            .get(PLATFORM)
-            .ok_or("この環境向けの更新がありません。")?;
-        let url =
-            reqwest::Url::parse(&platform.url).map_err(|_| "更新ファイルの場所が不正です。")?;
+        let Some(platform) = feed.platforms.get(PLATFORM) else {
+            missing = false;
+            continue;
+        };
+        let Ok(url) = reqwest::Url::parse(&platform.url) else {
+            missing = false;
+            continue;
+        };
+        if !allowed_download(&url) || platform.signature.trim().is_empty() {
+            missing = false;
+            continue;
+        }
         return Ok(Some(Release {
             version: feed.version,
             notes: feed.notes,
@@ -539,6 +650,10 @@ fn parse_version(value: &str) -> Result<[u64; 3], String> {
 fn is_newer(candidate: &str, current: &str) -> Result<bool, String> {
     Ok(parse_version(candidate)? > parse_version(current)?)
 }
+
+/// 更新を中止したが、止めていた受信を戻せなかったとき。受信が止まったままなので利用者に知らせる。
+const RESUME_FAILED: &str =
+    "更新の適用を中止しましたが、通知の受信を戻せませんでした。接続を開始してください。";
 
 const MAX_FEED_BYTES: u64 = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 200 * 1024 * 1024;
@@ -628,35 +743,211 @@ pub fn allowed_download(url: &reqwest::Url) -> bool {
         && url.path().ends_with("-setup.exe")
 }
 
-/// 検証済みのNSISを一時フォルダーへ書き出す(まだ起動しない)。
-fn stage_installer(bytes: &[u8]) -> Result<PathBuf, String> {
-    let directory = std::env::temp_dir().join(format!("DiToVR-update-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let file = directory.join("DiToVR-setup.exe");
-    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-    Ok(file)
+const STAGED_DIRECTORY_PREFIX: &str = "DiToVR-update-";
+const STAGED_INSTALLER_NAME: &str = "DiToVR-setup.exe";
+
+struct StagedInstaller(PathBuf);
+
+impl Drop for StagedInstaller {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
 }
 
-/// 書き出し済みのNSISをパッシブで起動し、このプロセスを終了する(インストーラーが再起動する)。
-fn launch_staged(file: &Path) -> Result<(), String> {
+/// 検証済みのNSISを一時フォルダーへ書き出す(まだ起動しない)。
+fn stage_installer(bytes: &[u8]) -> Result<StagedInstaller, String> {
+    use std::{fs, io::Write};
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut random = [0u8; 16];
+    // SAFETY: The system RNG needs no algorithm handle and writes at most the passed buffer length.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            random.as_mut_ptr(),
+            random.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err("更新用の一時フォルダー名を生成できませんでした。".into());
+    }
+    let directory = std::env::temp_dir().join(format!(
+        "{STAGED_DIRECTORY_PREFIX}{:032x}",
+        u128::from_le_bytes(random)
+    ));
+    fs::create_dir(&directory).map_err(|e| e.to_string())?;
+    let path = directory.join(STAGED_INSTALLER_NAME);
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = fs::remove_dir(directory);
+            return Err(error.to_string());
+        }
+    };
+    let staged = StagedInstaller(path);
+    let written = file.write_all(bytes);
+    drop(file);
+    written.map_err(|e| e.to_string())?;
+    Ok(staged)
+}
+
+#[cfg(not(feature = "microsoft-store"))]
+const STAGED_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[cfg(not(feature = "microsoft-store"))]
+pub fn cleanup_staged_installers() {
+    let _ = std::thread::Builder::new()
+        .name("update-cleanup".into())
+        .spawn(|| cleanup_staged_installers_in(&std::env::temp_dir(), SystemTime::now()));
+}
+
+#[cfg(not(feature = "microsoft-store"))]
+fn cleanup_staged_installers_in(root: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGED_DIRECTORY_PREFIX))
+            .is_some_and(|hex| {
+                hex.len() == 32
+                    && hex
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        {
+            let _ = remove_stale_staged_directory(&entry.path(), now);
+        }
+    }
+}
+
+#[cfg(not(feature = "microsoft-store"))]
+fn remove_stale_staged_directory(path: &Path, now: SystemTime) -> std::io::Result<()> {
+    use std::{
+        fs::{self, OpenOptions},
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_WRITE_DATA,
+    };
+
+    let expired = |metadata: &fs::Metadata| {
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && metadata.modified().is_ok_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age >= STAGED_RETENTION)
+            })
+    };
+    // Deny writes and replacement while checking and cleaning the directory.
+    let directory = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() || !expired(&metadata) {
+        return Ok(());
+    }
+
+    let mut children = fs::read_dir(path)?;
+    if let Some(child) = children.next() {
+        let child = child?;
+        if child.file_name() != STAGED_INSTALLER_NAME || children.next().is_some() {
+            return Ok(());
+        }
+        // Windows denies write access while the executable image is mapped.
+        // Delete through the same exclusive handle so it cannot be launched in between.
+        let installer = OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(child.path())?;
+        let metadata = installer.metadata()?;
+        if !metadata.is_file() || !expired(&metadata) {
+            return Ok(());
+        }
+        mark_for_removal(&installer)?;
+    }
+    drop(children);
+    mark_for_removal(&directory)
+}
+
+#[cfg(not(feature = "microsoft-store"))]
+fn mark_for_removal(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: The file owns a live handle with DELETE access and info matches the class.
+    let result = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn installer_parameters(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<u16> {
+    // Match the restart flags in main. Emit each at most once and pass no raw input to NSIS.
+    let flags = ["--setup", "--sound-only", "--normal"];
+    let mut present = [false; 3];
+    for arg in args {
+        if let Some(index) = flags.iter().position(|flag| arg == *flag) {
+            present[index] = true;
+        }
+    }
+    let mut parameters = String::from("/P /UPDATE /R");
+    if present.contains(&true) {
+        parameters.push_str(" /ARGS");
+        for (flag, _) in flags
+            .into_iter()
+            .zip(present)
+            .filter(|(_, present)| *present)
+        {
+            parameters.push(' ');
+            parameters.push_str(flag);
+        }
+    }
+    parameters.encode_utf16().chain(Some(0)).collect()
+}
+
+/// 書き出し済みのNSISをパッシブで起動する(インストーラーがアプリを再起動する)。
+fn launch_staged(staged: &StagedInstaller) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOW};
     let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut parameters = String::from("/P /UPDATE /R");
-    if !args.is_empty() {
-        parameters.push_str(" /ARGS");
-        for arg in &args {
-            parameters.push(' ');
-            parameters.push_str(&arg.replace('"', "\"\""));
-        }
+    let executable = wide(staged.0.as_os_str());
+    let parameters = installer_parameters(std::env::args_os().skip(1));
+    // NSIS stores the executable path and parameters in one 1024-unit buffer.
+    // Both vectors include a NUL. Account for two quotes and a separating space.
+    if executable.len() + parameters.len() + 2 > 1024 {
+        return Err("launch".into());
     }
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             wide("open".as_ref()).as_ptr(),
-            wide(file.as_os_str()).as_ptr(),
-            wide(parameters.as_ref()).as_ptr(),
+            executable.as_ptr(),
+            parameters.as_ptr(),
             std::ptr::null(),
             SW_SHOW,
         )
@@ -664,7 +955,7 @@ fn launch_staged(file: &Path) -> Result<(), String> {
     if result as isize <= 32 {
         return Err("launch".into());
     }
-    std::process::exit(0);
+    Ok(())
 }
 
 pub fn migrate_preferences_from(sources: &[&Path], destination: &Path) -> std::io::Result<bool> {
@@ -690,31 +981,8 @@ pub fn migrate_preferences(previous: &Path, destination: &Path) -> std::io::Resu
     };
     serde_json::from_slice::<Preferences>(&bytes)
         .map_err(|_| std::io::Error::other("更新設定の形式が不正です"))?;
-    let temporary = destination.with_extension("updates.tmp");
-    std::fs::write(&temporary, &bytes)?;
-    replace_file(&temporary, destination)?;
+    ditovr_core::config::write_generated_file(destination, &bytes)?;
     Ok(true)
-}
-
-fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 /// NSISが記録した実際のインストール先と一致するときだけ自動適用する。コピーしたZIP版では更新しない。
@@ -754,17 +1022,30 @@ fn installed_executable() -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// 画面（UIスレッド）の代わり: 一定間隔で最新の編集状態を公開し続ける。
-    fn spawn_ui(gate: &Arc<UpdateGate>, editing: &Arc<AtomicBool>) -> Arc<AtomicBool> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (gate, editing, flag) = (gate.clone(), editing.clone(), stop.clone());
-        std::thread::spawn(move || {
-            while !flag.load(Ordering::SeqCst) {
-                gate.publish_editing(editing.load(Ordering::SeqCst));
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        stop
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ditovr-update-test-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -798,44 +1079,36 @@ mod tests {
     }
 
     #[test]
-    fn commit_is_decided_by_the_ui_thread_from_the_latest_editing_state() {
-        let gate = Arc::new(UpdateGate::default());
-        let editing = Arc::new(AtomicBool::new(false));
-        let ui = spawn_ui(&gate, &editing);
+    fn commit_gates_ui_actions_until_released() {
+        let gate = UpdateGate::default();
         assert!(gate.try_reserve());
-        assert!(
-            gate.commit(Duration::from_secs(2)),
-            "a clean form is committed by the UI"
-        );
-        assert!(
-            gate.publish_editing(true),
-            "after the commit editing cannot take over"
-        );
+        assert!(!gate.is_committed());
+        assert!(std::thread::scope(|scope| scope
+            .spawn(|| gate.request_commit())
+            .join()
+            .unwrap()));
+        assert!(!gate.is_committed());
         assert!(gate.publish_editing(false));
-        gate.release(); // インストーラーの起動に失敗したとき
-        assert!(gate.try_reserve(), "release reopens the gate");
-        ui.store(true, Ordering::SeqCst);
+        assert!(gate.wait_for_commit(Duration::ZERO));
+        assert!(gate.is_committed());
+        assert!(gate.publish_editing(true));
+        gate.release();
+        assert!(!gate.is_committed());
+        assert!(gate.try_reserve());
     }
 
     #[test]
     fn an_edit_that_exists_when_the_commit_is_decided_always_wins() {
-        for _ in 0..200 {
-            let gate = Arc::new(UpdateGate::default());
-            let editing = Arc::new(AtomicBool::new(false));
-            let ui = spawn_ui(&gate, &editing);
-            assert!(gate.try_reserve());
-            // 確定を要求している最中に入力が始まる（公開前の入力でも、判断はUI側の最新の状態）。
-            editing.store(true, Ordering::SeqCst);
-            let committed = gate.commit(Duration::from_millis(300));
-            if committed {
-                // 確定が先に判断されていた場合だけ許される（入力は確定の後）。
-                assert!(gate.publish_editing(true));
-            } else {
-                gate.release();
-                assert!(!gate.try_reserve(), "the editor owns the gate");
-            }
-            ui.store(true, Ordering::SeqCst);
-        }
+        let gate = UpdateGate::default();
+        assert!(gate.try_reserve());
+        assert!(std::thread::scope(|scope| scope
+            .spawn(|| gate.request_commit())
+            .join()
+            .unwrap()));
+        assert!(!gate.publish_editing(true));
+        assert!(!gate.wait_for_commit(Duration::ZERO));
+        gate.release();
+        assert!(!gate.try_reserve(), "the editor owns the gate");
     }
 
     #[test]
@@ -851,6 +1124,34 @@ mod tests {
             "still reserved: retry is allowed"
         );
         gate.release();
+        assert!(gate.try_reserve());
+    }
+
+    #[test]
+    fn vr_editing_blocks_update_reservation_and_commit_until_cleared() {
+        let gate = UpdateGate::default();
+        assert!(!gate.set_vr_editing(true));
+        assert!(!gate.try_reserve(), "VR editing blocks reservation");
+        assert!(
+            !gate.publish_editing(false),
+            "clean desktop does not clear VR editing"
+        );
+        assert!(!gate.try_reserve());
+        assert!(!gate.set_vr_editing(false));
+        assert!(gate.try_reserve());
+
+        // VR editing cancels an active commit request.
+        assert!(gate.request_commit());
+        assert!(!gate.set_vr_editing(true));
+        assert!(!gate.publish_editing(false));
+        assert!(!gate.wait_for_commit(Duration::ZERO));
+        assert!(!gate.is_committed());
+
+        // Clearing VR editing while Desktop is editing keeps the gate blocked.
+        assert!(!gate.publish_editing(true));
+        assert!(!gate.set_vr_editing(false));
+        assert!(!gate.try_reserve());
+        assert!(!gate.publish_editing(false));
         assert!(gate.try_reserve());
     }
 
@@ -887,13 +1188,255 @@ mod tests {
         assert!(read_limited(streamed, 4, |_, _| {}).await.is_err());
     }
 
+    /// 1回だけ応答するローカルのHTTPサーバーを、応答ごとに立てて URL を返す。
+    async fn serve_each(responses: Vec<Vec<u8>>) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut urls = Vec::new();
+        for raw in responses {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}/", listener.local_addr().unwrap()));
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(&raw).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+        urls
+    }
+    fn http(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_broken_first_feed_falls_back_to_the_second_and_only_404_means_unpublished() {
+        let download = "https://github.com/Yumiiiiiiiiii/DiToVR/releases/download/v99.0.0/DiToVR_99.0.0_x64-setup.exe";
+        let feed = |url: &str, signature: &str| {
+            serde_json::json!({
+                "version": "99.0.0",
+                "platforms": {"windows-x86_64": {"url": url, "signature": signature}},
+            })
+            .to_string()
+        };
+        let good = http("200 OK", &feed(download, "sig"));
+        let client = reqwest::Client::new();
+        for broken in [
+            http("500 Internal Server Error", ""),
+            http("200 OK", "<html>proxy error</html>"),
+            // 読めるが使えない内容（版が不正、この環境向けが無い、場所が不正）も次へ進む。
+            http("200 OK", r#"{"version":"invalid","platforms":{}}"#),
+            http("200 OK", r#"{"version":"99.0.0","platforms":{}}"#),
+            http("200 OK", &feed("not a url", "s")),
+            http("200 OK", &feed("https://evil.example/x-setup.exe", "s")),
+            http("200 OK", &feed(download, "")),
+            http("200 OK", &feed(download, " \t")),
+        ] {
+            let urls = serve_each(vec![broken, good.clone()]).await;
+            let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+            let release = fetch_release(&client, &urls, "0.4.2")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(release.version, "99.0.0");
+            assert_eq!(release.url.as_str(), download);
+            assert_eq!(release.signature, "sig");
+        }
+        // すべて 404 のときだけ「未公開」。
+        let urls = serve_each(vec![http("404 Not Found", ""), http("404 Not Found", "")]).await;
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let error = fetch_release(&client, &urls, "0.4.2").await.err().unwrap();
+        assert!(error.contains("公開されていない"));
+        // 5xx は「未公開」と誤表示しない。
+        let urls = serve_each(vec![
+            http("503 Service Unavailable", ""),
+            http("404 Not Found", ""),
+        ])
+        .await;
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let error = fetch_release(&client, &urls, "0.4.2").await.err().unwrap();
+        assert!(!error.contains("公開されていない") && error.contains("確認できませんでした"));
+    }
+
+    #[test]
+    fn staging_creates_distinct_installers() {
+        let first = stage_installer(b"first").unwrap();
+        let second = stage_installer(b"second").unwrap();
+        assert_ne!(first.0.parent(), second.0.parent());
+        assert_eq!(std::fs::read(&first.0).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second.0).unwrap(), b"second");
+    }
+
+    #[test]
+    fn installer_relaunch_tail_contains_only_known_flags_once() {
+        assert_eq!(
+            installer_parameters([]),
+            "/P /UPDATE /R"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        );
+        let parameters = installer_parameters(
+            ["--normal", "--setup", "--sound-only"]
+                .into_iter()
+                .cycle()
+                .take(1024)
+                .map(Into::into),
+        );
+        assert_eq!(
+            parameters,
+            "/P /UPDATE /R /ARGS --setup --sound-only --normal"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(parameters.len(), 50);
+        assert!(
+            include_str!("../installer/DiToVR.nsi")
+                .contains(r#"${GetOptions} $R0 "/ARGS" $RelaunchArgs"#)
+        );
+    }
+
+    #[test]
+    fn installer_relaunch_tail_drops_nsis_switches_and_unknown_arguments() {
+        let switches = [r"/D=C:\OtherDir", "/NCRC", "/S", "--debug", "--setup /S"];
+        assert_eq!(
+            installer_parameters(switches.map(Into::into)),
+            installer_parameters([])
+        );
+        assert_eq!(
+            installer_parameters(switches.into_iter().chain(["--setup"]).map(Into::into)),
+            "/P /UPDATE /R /ARGS --setup"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(not(feature = "microsoft-store"))]
+    #[test]
+    fn cleanup_only_removes_stale_unlocked_staging_directories() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+
+        let fixture = TestDirectory::new();
+        let root = &fixture.0;
+        let make_stage = |suffix: &str| {
+            let path = root.join(format!("{STAGED_DIRECTORY_PREFIX}{suffix}"));
+            fs::create_dir(&path).unwrap();
+            path
+        };
+        let stale = make_stage(&"a".repeat(32));
+        let empty = make_stage(&"b".repeat(32));
+        let busy = make_stage(&"c".repeat(32));
+        let unrelated = make_stage(&"d".repeat(32));
+        let wrong_name = make_stage(&"g".repeat(32));
+        let uppercase = make_stage(&"A0".repeat(16));
+        let collision = make_stage(&"e".repeat(32));
+        fs::create_dir(collision.join(STAGED_INSTALLER_NAME)).unwrap();
+        for path in [&stale, &busy, &unrelated, &wrong_name, &uppercase] {
+            fs::write(path.join(STAGED_INSTALLER_NAME), b"installer").unwrap();
+        }
+        fs::write(unrelated.join("keep.txt"), b"keep").unwrap();
+        let busy_file = busy.join(STAGED_INSTALLER_NAME);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&busy_file)
+            .unwrap();
+
+        cleanup_staged_installers_in(root, SystemTime::now());
+        assert!(stale.join(STAGED_INSTALLER_NAME).is_file());
+        assert!(empty.is_dir());
+        let later = SystemTime::now() + STAGED_RETENTION + Duration::from_secs(1);
+        cleanup_staged_installers_in(root, later);
+        assert!(!stale.exists());
+        assert!(!empty.exists());
+        assert!(busy_file.is_file());
+        assert!(unrelated.join(STAGED_INSTALLER_NAME).is_file());
+        assert!(wrong_name.join(STAGED_INSTALLER_NAME).is_file());
+        assert!(uppercase.join(STAGED_INSTALLER_NAME).is_file());
+        assert!(collision.join(STAGED_INSTALLER_NAME).is_dir());
+        assert_eq!(fs::read(unrelated.join("keep.txt")).unwrap(), b"keep");
+
+        drop(lock);
+        cleanup_staged_installers_in(root, later);
+        assert!(!busy.exists());
+    }
+
+    #[cfg(not(feature = "microsoft-store"))]
+    #[test]
+    fn cleanup_preserves_a_staging_junction_and_its_target() {
+        use std::{fs, os::windows::fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let fixture = TestDirectory::new();
+        let root = &fixture.0;
+        let target = root.join("junction-target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(STAGED_INSTALLER_NAME), b"keep").unwrap();
+        let junction_name = format!("{STAGED_DIRECTORY_PREFIX}{}", "f".repeat(32));
+        let junction = root.join(&junction_name);
+        let result = std::process::Command::new("cmd.exe")
+            .current_dir(root)
+            .args([
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                &junction_name,
+                "junction-target",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+
+        let later = SystemTime::now() + STAGED_RETENTION + Duration::from_secs(1);
+        cleanup_staged_installers_in(root, later);
+        let attributes = fs::symlink_metadata(&junction).unwrap().file_attributes();
+        assert_ne!(attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+        assert_eq!(
+            fs::read(target.join(STAGED_INSTALLER_NAME)).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            fs::read(junction.join(STAGED_INSTALLER_NAME)).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn dropping_a_staged_installer_cleans_up_only_its_file_and_an_empty_parent() {
+        let fixture = TestDirectory::new();
+        let directory = fixture.0.join("stage");
+        std::fs::create_dir(&directory).unwrap();
+        let installer = directory.join("DiToVR-setup.exe");
+        let other = directory.join("keep.txt");
+        std::fs::write(&installer, b"installer").unwrap();
+        std::fs::write(&other, b"keep").unwrap();
+
+        drop(StagedInstaller(installer.clone()));
+        assert!(!installer.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+
+        std::fs::remove_file(other).unwrap();
+        std::fs::write(&installer, b"installer").unwrap();
+        drop(StagedInstaller(installer.clone()));
+        assert!(!installer.exists());
+        assert!(!directory.exists());
+    }
+
     struct RuntimeHost(crate::runtime::Runtime);
     impl Host for RuntimeHost {
-        fn prepare(&self) -> bool {
-            self.0.execute("pause", Default::default()).is_ok()
+        fn prepare(&self) -> Result<bool, &'static str> {
+            self.0.pause_for_update();
+            Ok(true)
         }
-        fn cancel(&self) {
-            let _ = self.0.execute("connect", Default::default());
+        fn cancel(&self) -> bool {
+            self.0.resume_for_update().is_ok()
         }
     }
 
@@ -991,9 +1534,8 @@ mod tests {
 
     #[test]
     fn preferences_migrate_once_and_never_overwrite() {
-        let dir = std::env::temp_dir().join(format!("ditovr-upd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (old, new) = (dir.join("old.json"), dir.join("updates.json"));
+        let fixture = TestDirectory::new();
+        let (old, new) = (fixture.0.join("old.json"), fixture.0.join("updates.json"));
         std::fs::write(&old, br#"{"auto_update":false}"#).unwrap();
         assert!(migrate_preferences_from(&[&old], &new).unwrap());
         assert_eq!(std::fs::read(&new).unwrap(), br#"{"auto_update":false}"#);
@@ -1003,13 +1545,12 @@ mod tests {
         std::fs::remove_file(&new).unwrap();
         std::fs::write(&old, b"{bad").unwrap();
         assert!(migrate_preferences_from(&[&old], &new).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn store_builds_never_enable_updates_or_network() {
         let dir = std::env::temp_dir().join("ditovr-store-upd.json");
-        let u = Updater::with(dir, false, false, true);
+        let u = Updater::with(dir, false, false, true).unwrap();
         let s = u.snapshot();
         assert!(s.store_managed && !s.can_check && !s.auto_update && !s.supported);
         assert!(u.set_auto_update(true).is_err());

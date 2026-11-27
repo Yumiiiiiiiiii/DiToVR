@@ -10,7 +10,7 @@ Microsoft Store 用 MSIX の作成・申請は [Store 配布ガイド](MICROSOFT
 
 | 場所 | 内容 |
 | --- | --- |
-| `src/`、ルートの `Cargo.toml` | 共通 Core（Discord IPC、受信判定、XSOverlay、音声、設定、診断） |
+| `src/`、ルートの `Cargo.toml` | 共通 Core（Discord IPC、受信判定、VR 表示・復旧、音声、設定、診断） |
 | `desktop/` | 製品本体（GPUI）。独立した Cargo manifest / lockfile。`installer/` に NSIS、`tests/fixtures/` に更新署名の検証データ |
 | `scripts/`、`store/`、`.github/workflows/` | 配布・Store 申請・CI |
 
@@ -22,6 +22,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File desktop/build.ps1 -Release -
 ```
 
 出力は `%LOCALAPPDATA%/DiToVRBuildCache/desktop-standard|desktop-store/release/DiToVR.exe` です。`-Check`、`-Clippy`、`-Test` も使えます。ダミー表示の確認は `DiToVR.exe --ui-preview`（実設定・外部接続なし）、実受信の診断は `--debug` です。
+
+### 開発用の表示と診断トレース
+
+通常起動の「診断」タブには、接続状態・通知の件数・最新の状態だけを表示します。開発・計測用の表示（ビルド情報、設定ファイルパス、描画計測、受信処理テスト、画面サイズ確認など）と VR オーバーレイの診断トレースは、起動引数または環境変数で有効にします。
+
+| 指定 | 診断タブの「開発用の表示」 | VR オーバーレイ診断トレース（`stderr`） |
+| --- | --- | --- |
+| なし（通常起動） | 非表示 | 無効 |
+| `--dev` または `DITOVR_DEV=1` | 表示 | 有効 |
+| `DITOVR_OVERLAY_TRACE=1` | 非表示 | 有効（既存互換） |
+
+```powershell
+# 開発用の表示と VR オーバーレイ診断トレースをまとめて有効化
+.\DiToVR.exe --dev 2> .\dev-stderr.log
+
+# 環境変数で同じ挙動にする
+$env:DITOVR_DEV = "1"; .\DiToVR.exe 2> .\dev-stderr.log
+
+# 既存の診断トレースのみ（通常 UI のまま）
+$env:DITOVR_OVERLAY_TRACE = "1"; .\DiToVR.exe 2> .\overlay-trace.log
+```
+
+起動時に `stderr` へ 1 行のバージョン情報（`DiToVR v<版> (...) / GPUI ... / gpui-component ...`）を出力します。引数一覧は `DiToVR.exe --help`（または `-h`）で確認できます。
 
 ```powershell
 cargo fmt --check
@@ -42,6 +65,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer-hooks
 ```
 
 この検証はワークスペースの `target` 内に作ったダミー設定だけを使います。実際のアプリ設定には触れません。
+
+VR 関連の構成と制約は [内部構造](../ARCHITECTURE.md#vr-表示と-steamvr-連携作業ツリー)、競合の保留事項は [既知課題](../.ai-collab/reports/known-issues-vrsettings-races.md) を参照してください。自動テストやダミーの検証は SteamVR・HMD 実機、インストーラーの E2E、Store 実機での動作確認を意味しません。これらは未検証です。
 
 署名付き配布ビルドには更新用の秘密鍵が必要です。[ビルド・公開手順](#ローカルで署名付きビルドを作る) を参照してください。
 

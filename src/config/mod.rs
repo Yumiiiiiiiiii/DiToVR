@@ -1,4 +1,6 @@
+pub mod schema;
 mod storage;
+pub(crate) use storage::atomic_write;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,7 +38,8 @@ fn write_lock() -> io::Result<MutexGuard<'static, ()>> {
         .map_err(|_| io::Error::other("設定保存の状態を確認できません。再起動してください。"))
 }
 
-pub(crate) fn write_generated_file(path: &Path, content: &[u8]) -> io::Result<()> {
+/// Atomically write a non-config generated file (audio cache, update preferences, …).
+pub fn write_generated_file(path: &Path, content: &[u8]) -> io::Result<()> {
     storage::atomic_write(path, content)
 }
 
@@ -52,8 +55,30 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// Notification overlay backend preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayMode {
+    Auto,
+    Native,
+    #[default]
+    Xsoverlay,
+    Disabled,
+}
+
+/// Coordinate frame for native overlay placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayAnchor {
+    #[default]
+    Hmd,
+    Left,
+    Right,
+    World,
+}
+
 /// Debug is deliberately omitted: this struct contains decrypted credentials.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     #[serde(rename = "THEME")]
@@ -80,6 +105,34 @@ pub struct Config {
     pub log_message_content: bool,
     #[serde(rename = "AUTO_EXIT_WITH_VR")]
     pub auto_exit_with_vr: bool,
+    #[serde(rename = "XSOVERLAY_RECOVERY")]
+    pub xsoverlay_recovery: bool,
+    #[serde(rename = "XSOVERLAY_RECOVERY_ONLY_WHILE_STEAMVR")]
+    pub xsoverlay_recovery_only_while_steamvr: bool,
+    #[serde(rename = "XSOVERLAY_RECOVERY_DELAY_SECS")]
+    pub xsoverlay_recovery_delay_secs: u32,
+    #[serde(rename = "XSOVERLAY_RECOVERY_MAX_RESTARTS")]
+    pub xsoverlay_recovery_max_restarts: u32,
+    #[serde(rename = "OVERLAY_MODE")]
+    pub overlay_mode: OverlayMode,
+    #[serde(rename = "OVERLAY_ANCHOR")]
+    pub overlay_anchor: OverlayAnchor,
+    #[serde(rename = "OVERLAY_X")]
+    pub overlay_x: f64,
+    #[serde(rename = "OVERLAY_Y")]
+    pub overlay_y: f64,
+    #[serde(rename = "OVERLAY_Z")]
+    pub overlay_z: f64,
+    #[serde(rename = "OVERLAY_WIDTH_M")]
+    pub overlay_width_m: f64,
+    #[serde(rename = "OVERLAY_SCALE")]
+    pub overlay_scale: f64,
+    #[serde(rename = "OVERLAY_ROTATION_DEG")]
+    pub overlay_rotation_deg: f64,
+    #[serde(rename = "OVERLAY_OPACITY")]
+    pub overlay_opacity: f64,
+    #[serde(rename = "OVERLAY_DISTANCE_M")]
+    pub overlay_distance_m: f64,
     #[serde(rename = "WHITELIST_CHANNEL_IDS")]
     pub whitelist_channel_ids: Vec<String>,
     #[serde(rename = "RECEIVE_MODE")]
@@ -104,23 +157,42 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: ThemePreference::System,
-            client_id: DEFAULT_CLIENT_ID.to_string(),
-            client_secret: DEFAULT_CLIENT_SECRET.to_string(),
-            redirect_uri: "http://localhost/".to_string(),
-            notification_sound: String::new(),
-            notification_sound_only: false,
-            notification_volume: 0.0,
-            notification_timeout: 5.0,
-            max_title_length: 35,
-            max_content_length: 70,
+            theme: schema::default_theme(),
+            client_id: schema::SettingKey::ClientId.default_text().to_string(),
+            client_secret: schema::SettingKey::ClientSecret.default_text().to_string(),
+            redirect_uri: schema::SettingKey::RedirectUri.default_text().to_string(),
+            notification_sound: schema::SettingKey::NotificationSound
+                .default_text()
+                .to_string(),
+            notification_sound_only: schema::SettingKey::NotificationSoundOnly.default_bool(),
+            notification_volume: schema::SettingKey::NotificationVolume.default_f64(),
+            notification_timeout: schema::SettingKey::NotificationTimeout.default_f64(),
+            max_title_length: schema::SettingKey::MaxTitleLength.default_usize(),
+            max_content_length: schema::SettingKey::MaxContentLength.default_usize(),
             log_message_content: false,
-            auto_exit_with_vr: true,
+            auto_exit_with_vr: schema::SettingKey::AutoExitWithVr.default_bool(),
+            xsoverlay_recovery: schema::SettingKey::XsOverlayRecovery.default_bool(),
+            xsoverlay_recovery_only_while_steamvr:
+                schema::SettingKey::XsOverlayRecoveryOnlyWhileSteamVr.default_bool(),
+            xsoverlay_recovery_delay_secs: schema::SettingKey::XsOverlayRecoveryDelaySecs
+                .default_u32(),
+            xsoverlay_recovery_max_restarts: schema::SettingKey::XsOverlayRecoveryMaxRestarts
+                .default_u32(),
+            overlay_mode: schema::default_overlay_mode(),
+            overlay_anchor: schema::default_overlay_anchor(),
+            overlay_x: schema::SettingKey::OverlayX.default_f64(),
+            overlay_y: schema::SettingKey::OverlayY.default_f64(),
+            overlay_z: schema::SettingKey::OverlayZ.default_f64(),
+            overlay_width_m: schema::SettingKey::OverlayWidthM.default_f64(),
+            overlay_scale: schema::SettingKey::OverlayScale.default_f64(),
+            overlay_rotation_deg: schema::SettingKey::OverlayRotationDeg.default_f64(),
+            overlay_opacity: schema::SettingKey::OverlayOpacity.default_f64(),
+            overlay_distance_m: schema::SettingKey::OverlayDistanceM.default_f64(),
             whitelist_channel_ids: Vec::new(),
-            receive_mode: Default::default(),
-            bot_token: String::new(),
-            bot_guild_id: String::new(),
-            bot_user_id: String::new(),
+            receive_mode: schema::default_receive_mode(),
+            bot_token: schema::SettingKey::BotToken.default_text().to_string(),
+            bot_guild_id: schema::SettingKey::BotGuildId.default_text().to_string(),
+            bot_user_id: schema::SettingKey::BotUserId.default_text().to_string(),
             access_token: String::new(),
             refresh_token: String::new(),
             onboarding_completed: None,
@@ -129,6 +201,35 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Restore native overlay placement and appearance to their defaults.
+    pub fn reset_overlay_placement(&mut self) {
+        let defaults = Self::default();
+        self.overlay_anchor = defaults.overlay_anchor;
+        self.overlay_x = defaults.overlay_x;
+        self.overlay_y = defaults.overlay_y;
+        self.overlay_z = defaults.overlay_z;
+        self.overlay_width_m = defaults.overlay_width_m;
+        self.overlay_scale = defaults.overlay_scale;
+        self.overlay_rotation_deg = defaults.overlay_rotation_deg;
+        self.overlay_opacity = defaults.overlay_opacity;
+        self.overlay_distance_m = defaults.overlay_distance_m;
+    }
+
+    pub(crate) fn validate_notification_timeout(&self) -> Result<(), &'static str> {
+        schema::SettingKey::NotificationTimeout
+            .number_spec()
+            .validate(self.notification_timeout)
+    }
+
+    pub(crate) fn validate_overlay_placement(&self) -> Result<(), &'static str> {
+        for key in schema::SettingKey::OVERLAY_PLACEMENT_NUMBERS {
+            if let Some(value) = key.number_from_config(self) {
+                key.number_spec().validate(value)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn needs_onboarding(&self) -> bool {
         !self
             .onboarding_completed
@@ -159,26 +260,29 @@ impl Config {
                 "REDIRECT_URI はユーザー情報・フラグメントを含まない HTTP(S) URL にしてください。",
             );
         }
-        if !self.notification_volume.is_finite() || !(0.0..=1.0).contains(&self.notification_volume)
-        {
-            return Err("NOTIFICATION_VOLUME は 0.0 ～ 1.0 にしてください。");
+        schema::SettingKey::NotificationVolume
+            .number_spec()
+            .validate(self.notification_volume)?;
+        if self.notification_sound_only {
+            schema::SOUND_ONLY_CONDITION.check_audible(
+                !self.notification_sound.is_empty(),
+                self.notification_volume,
+            )?;
         }
-        if self.notification_sound_only
-            && (self.notification_sound.is_empty() || self.notification_volume <= 0.0)
-        {
-            return Err("NOTIFICATION_SOUND_ONLY 通知音のみを使うには、通知音を選び音量を1%以上にしてください。");
-        }
-        if !self.notification_timeout.is_finite()
-            || !(1.0..=30.0).contains(&self.notification_timeout)
-        {
-            return Err("NOTIFICATION_TIMEOUT は 1.0 ～ 30.0 秒にしてください。");
-        }
-        if !(10..=200).contains(&self.max_title_length) {
-            return Err("MAX_TITLE_LENGTH は 10 ～ 200 にしてください。");
-        }
-        if !(10..=2000).contains(&self.max_content_length) {
-            return Err("MAX_CONTENT_LENGTH は 10 ～ 2000 にしてください。");
-        }
+        self.validate_notification_timeout()?;
+        schema::SettingKey::MaxTitleLength
+            .number_spec()
+            .validate_usize(self.max_title_length)?;
+        schema::SettingKey::MaxContentLength
+            .number_spec()
+            .validate_usize(self.max_content_length)?;
+        schema::SettingKey::XsOverlayRecoveryDelaySecs
+            .number_spec()
+            .validate_u32(self.xsoverlay_recovery_delay_secs)?;
+        schema::SettingKey::XsOverlayRecoveryMaxRestarts
+            .number_spec()
+            .validate_u32(self.xsoverlay_recovery_max_restarts)?;
+        self.validate_overlay_placement()?;
         let mut unique = std::collections::HashSet::new();
         if self.whitelist_channel_ids.len() > 32
             || self
@@ -326,6 +430,21 @@ pub fn save_setup_at(path: &Path, config: &Config) -> io::Result<()> {
     raw["MAX_TITLE_LENGTH"] = Value::from(config.max_title_length);
     raw["MAX_CONTENT_LENGTH"] = Value::from(config.max_content_length);
     raw["AUTO_EXIT_WITH_VR"] = Value::Bool(config.auto_exit_with_vr);
+    raw["XSOVERLAY_RECOVERY"] = Value::Bool(config.xsoverlay_recovery);
+    raw["XSOVERLAY_RECOVERY_ONLY_WHILE_STEAMVR"] =
+        Value::Bool(config.xsoverlay_recovery_only_while_steamvr);
+    raw["XSOVERLAY_RECOVERY_DELAY_SECS"] = Value::from(config.xsoverlay_recovery_delay_secs);
+    raw["XSOVERLAY_RECOVERY_MAX_RESTARTS"] = Value::from(config.xsoverlay_recovery_max_restarts);
+    raw["OVERLAY_MODE"] = serde_json::to_value(config.overlay_mode)?;
+    raw["OVERLAY_ANCHOR"] = serde_json::to_value(config.overlay_anchor)?;
+    raw["OVERLAY_X"] = Value::from(config.overlay_x);
+    raw["OVERLAY_Y"] = Value::from(config.overlay_y);
+    raw["OVERLAY_Z"] = Value::from(config.overlay_z);
+    raw["OVERLAY_WIDTH_M"] = Value::from(config.overlay_width_m);
+    raw["OVERLAY_SCALE"] = Value::from(config.overlay_scale);
+    raw["OVERLAY_ROTATION_DEG"] = Value::from(config.overlay_rotation_deg);
+    raw["OVERLAY_OPACITY"] = Value::from(config.overlay_opacity);
+    raw["OVERLAY_DISTANCE_M"] = Value::from(config.overlay_distance_m);
     raw["WHITELIST_CHANNEL_IDS"] = serde_json::to_value(&config.whitelist_channel_ids)?;
     raw["RECEIVE_MODE"] = serde_json::to_value(config.receive_mode)?;
     raw["BOT_TOKEN"] = Value::String(config.bot_token.clone());
@@ -382,8 +501,28 @@ pub fn save_receive_mode_at(
 
 pub fn complete_onboarding_at(path: &Path) -> io::Result<()> {
     let _guard = write_lock()?;
-    let mut raw = read_document(path)?;
-    decode_config(&raw)?;
+    // 初回案内は設定が未作成・未入力のときに出る。ここで validate() を要求すると、案内を閉じる操作が
+    // 必ず失敗する。壊れた JSON・型不正・復号できない認証情報だけを拒否し、ファイルは変更しない。
+    let mut raw = match read_document(path) {
+        Ok(raw) => {
+            let mut config: Config = serde_json::from_value(raw.clone()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "設定値の型が不正です。設定例を確認してください。",
+                )
+            })?;
+            decode_secrets(&mut config)?;
+            raw
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            // 認証情報のプレースホルダーを暗号化して残さないよう、完了の印だけを持つ文書から始める。
+            Value::Object(Default::default())
+        }
+        Err(e) => return Err(e),
+    };
     raw["ONBOARDING_COMPLETED"] = Value::Bool(true);
     storage::protect_secrets(&mut raw)?;
     storage::atomic_write(path, &serde_json::to_vec_pretty(&raw)?)
@@ -433,6 +572,39 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_can_be_dismissed_before_the_app_is_configured() {
+        let dir = std::env::temp_dir().join(format!("discord-vr-first-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        // 設定ファイルが未作成でも閉じられる。
+        assert!(setup_defaults(&path).unwrap().needs_onboarding());
+        complete_onboarding_at(&path).unwrap();
+        assert!(!setup_defaults(&path).unwrap().needs_onboarding());
+        // 認証情報が未入力（validate() に通らない）の既存ファイルでも閉じられ、他の値は保たれる。
+        let unconfigured = r#"{"CLIENT_ID":"","THEME":"dark"}"#;
+        fs::write(&path, unconfigured).unwrap();
+        assert!(setup_defaults(&path).unwrap().needs_onboarding());
+        complete_onboarding_at(&path).unwrap();
+        let saved = setup_defaults(&path).unwrap();
+        assert!(!saved.needs_onboarding());
+        assert_eq!(saved.theme, ThemePreference::Dark);
+        // 型が不正なファイル、復号できない認証情報は拒否し、内容を変えない。
+        for invalid in [
+            &br#"{"NOTIFICATION_TIMEOUT":"x"}"#[..],
+            &br#"{"CLIENT_SECRET":"dpapi:v1:YWJj"}"#[..],
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(complete_onboarding_at(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        // 未作成から作った設定は、認証情報のプレースホルダーを書き出さない。
+        fs::remove_file(&path).unwrap();
+        complete_onboarding_at(&path).unwrap();
+        let created = fs::read_to_string(&path).unwrap();
+        assert!(!created.contains("CLIENT_SECRET") && !created.contains("dpapi"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_protected_secret_is_decoded_by_both_load_paths() {
         let path =
             std::env::temp_dir().join(format!("discord-vr-secrets-{}.json", uuid::Uuid::new_v4()));
@@ -475,6 +647,114 @@ mod tests {
             client_secret: "test-secret".into(),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn legacy_json_gets_xsoverlay_and_default_placement() {
+        let config = decode_config(&serde_json::json!({
+            "CLIENT_ID": "123456789",
+            "CLIENT_SECRET": "test-secret"
+        }))
+        .unwrap();
+        assert_eq!(config.overlay_mode, OverlayMode::Xsoverlay);
+        assert_eq!(config.overlay_anchor, OverlayAnchor::Hmd);
+        assert_eq!(
+            [config.overlay_x, config.overlay_y, config.overlay_z],
+            [0.0; 3]
+        );
+        assert_eq!(config.overlay_width_m, 0.6);
+        assert_eq!(config.overlay_scale, 1.0);
+        assert_eq!(config.overlay_rotation_deg, 0.0);
+        assert_eq!(config.overlay_opacity, 1.0);
+        assert_eq!(config.overlay_distance_m, 1.0);
+    }
+
+    #[test]
+    fn overlay_settings_validate_bounds_and_finiteness() {
+        type SetOverlayField = fn(&mut Config, f64);
+        let fields: [(SetOverlayField, f64, f64); 8] = [
+            (|c, v| c.overlay_x = v, -2.0, 2.0),
+            (|c, v| c.overlay_y = v, -2.0, 2.0),
+            (|c, v| c.overlay_z = v, -2.0, 2.0),
+            (|c, v| c.overlay_width_m = v, 0.1, 1.0),
+            (|c, v| c.overlay_scale = v, 0.5, 2.0),
+            (|c, v| c.overlay_rotation_deg = v, -180.0, 180.0),
+            (|c, v| c.overlay_opacity = v, 0.1, 1.0),
+            (|c, v| c.overlay_distance_m = v, 0.5, 3.0),
+        ];
+        for (set, min, max) in fields {
+            let mut config = valid_config();
+            for valid in [min, max] {
+                set(&mut config, valid);
+                assert!(config.validate().is_ok());
+            }
+            for invalid in [
+                min - 0.001,
+                max + 0.001,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                set(&mut config, invalid);
+                assert!(config.validate().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_json_rejects_invalid_values() {
+        for (key, value) in [
+            ("OVERLAY_MODE", serde_json::json!("custom")),
+            ("OVERLAY_ANCHOR", serde_json::json!("controller")),
+            ("OVERLAY_X", serde_json::json!(-2.01)),
+            ("OVERLAY_WIDTH_M", serde_json::json!("NaN")),
+            ("OVERLAY_OPACITY", Value::Null),
+        ] {
+            let mut raw = serde_json::to_value(valid_config()).unwrap();
+            raw[key] = value;
+            assert!(decode_config(&raw).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn overlay_settings_round_trip_and_reset_placement() {
+        let path =
+            std::env::temp_dir().join(format!("ditovr-overlay-{}.json", uuid::Uuid::new_v4()));
+        let mut raw = serde_json::to_value(valid_config()).unwrap();
+        raw["EXTENSION"] = serde_json::json!({"enabled": true});
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut config = Config {
+            overlay_mode: OverlayMode::Native,
+            overlay_anchor: OverlayAnchor::Right,
+            overlay_x: -0.2,
+            overlay_y: 0.3,
+            overlay_z: 0.4,
+            overlay_width_m: 0.5,
+            overlay_scale: 1.5,
+            overlay_rotation_deg: -90.0,
+            overlay_opacity: 0.75,
+            overlay_distance_m: 2.0,
+            ..valid_config()
+        };
+        save_setup_at(&path, &config).unwrap();
+        let saved = read_document(&path).unwrap();
+        assert_eq!(saved["OVERLAY_MODE"], "native");
+        assert_eq!(saved["OVERLAY_ANCHOR"], "right");
+        assert_eq!(saved["EXTENSION"], raw["EXTENSION"]);
+        assert!(saved.get("OVERLAY_ASPECT").is_none());
+        assert!(load_from_path(&path, false).unwrap() == config);
+        config.overlay_distance_m = f64::NAN;
+        assert!(save_setup_at(&path, &config).is_err());
+        assert_eq!(read_document(&path).unwrap(), saved);
+        config.reset_overlay_placement();
+        assert!(
+            config
+                == Config {
+                    overlay_mode: OverlayMode::Native,
+                    ..valid_config()
+                }
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -644,6 +924,58 @@ mod tests {
         assert!(!config.log_message_content);
         assert_eq!(config.notification_volume, 0.0);
         assert_eq!(config.theme, ThemePreference::System);
+        assert!(!config.xsoverlay_recovery);
+        assert!(config.xsoverlay_recovery_only_while_steamvr);
+        assert_eq!(config.xsoverlay_recovery_delay_secs, 10);
+        assert_eq!(config.xsoverlay_recovery_max_restarts, 3);
+    }
+
+    #[test]
+    fn recovery_limits_are_validated_at_both_ends() {
+        let mut config = valid_config();
+        for delay in [4, 5, 120, 121] {
+            config.xsoverlay_recovery_delay_secs = delay;
+            assert_eq!(config.validate().is_ok(), (5..=120).contains(&delay));
+        }
+        config.xsoverlay_recovery_delay_secs = 10;
+        for restarts in [0, 1, 10, 11] {
+            config.xsoverlay_recovery_max_restarts = restarts;
+            assert_eq!(config.validate().is_ok(), (1..=10).contains(&restarts));
+        }
+    }
+
+    #[test]
+    fn recovery_settings_round_trip_and_preserve_unknown_keys_and_tokens() {
+        let path =
+            std::env::temp_dir().join(format!("ditovr-recovery-{}.json", uuid::Uuid::new_v4()));
+        let mut raw = serde_json::json!({
+            "CLIENT_ID": "123456789",
+            "CLIENT_SECRET": "test-secret",
+            "ACCESS_TOKEN": "dummy-access",
+            "REFRESH_TOKEN": "dummy-refresh",
+            "EXTENSION": {"future": [1, true]},
+        });
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut config = load_from_path(&path, false).unwrap();
+        config.xsoverlay_recovery = true;
+        config.xsoverlay_recovery_only_while_steamvr = false;
+        config.xsoverlay_recovery_delay_secs = 120;
+        config.xsoverlay_recovery_max_restarts = 10;
+        save_setup_at(&path, &config).unwrap();
+        assert_eq!(read_document(&path).unwrap()["EXTENSION"], raw["EXTENSION"]);
+        assert!(!storage::needs_protection(&read_document(&path).unwrap()));
+        assert!(load_from_path(&path, false).unwrap() == config);
+        config.xsoverlay_recovery_max_restarts = 0;
+        assert!(save_setup_at(&path, &config).is_err());
+        assert_eq!(
+            load_from_path(&path, false)
+                .unwrap()
+                .xsoverlay_recovery_max_restarts,
+            10
+        );
+        fs::remove_file(path).unwrap();
+        raw["XSOVERLAY_RECOVERY_DELAY_SECS"] = Value::String("10".into());
+        assert!(decode_config(&raw).is_err());
     }
 
     #[test]

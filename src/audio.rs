@@ -23,7 +23,7 @@ pub fn validate_sound_path(sound: &str) -> Result<(), &'static str> {
     }
     let path = Path::new(sound);
     if !path.is_absolute() {
-        return Err("通知音のファイルを「参照」から選んでください。");
+        return Err("通知音のファイルを「ファイルを選ぶ」から選んでください。");
     }
     if !path.extension().is_some_and(|ext| {
         ["mp3", "wav", "ogg"]
@@ -42,8 +42,9 @@ pub fn prepare_sound(sound: &str, cache_directory: &Path) -> Result<String, &'st
     if matches!(sound, "" | "default" | "error" | "warning") {
         return Ok(sound.into());
     }
-    let file = File::open(sound)
-        .map_err(|_| "通知音のファイルを読み込めません。「参照」から選び直してください。")?;
+    let file = File::open(sound).map_err(|_| {
+        "通知音のファイルを読み込めません。「ファイルを選ぶ」から選び直してください。"
+    })?;
     let mut bytes = Vec::new();
     file.take(MAX_INPUT_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -344,6 +345,27 @@ mod tests {
             fs::read_dir(directory.0.join("cache")).unwrap().count(),
             MAX_CACHED_SOUNDS + 1
         );
+    }
+
+    #[test]
+    fn relative_sound_path_error_names_the_file_picker() {
+        let error = validate_sound_path("relative.wav").unwrap_err();
+        assert!(error.contains("ファイルを選ぶ"));
+        assert!(!error.contains("参照"));
+    }
+
+    #[test]
+    fn missing_sound_file_error_names_the_file_picker() {
+        let directory = Directory::new();
+        let cache = directory.0.join("cache");
+        for filename in ["missing.wav", "missing.mp3"] {
+            let source = directory.0.join(filename);
+            let sound = source.to_str().unwrap();
+            validate_sound_path(sound).unwrap();
+            let error = prepare_sound(sound, &cache).unwrap_err();
+            assert!(error.contains("ファイルを選ぶ"));
+            assert!(!error.contains("参照"));
+        }
     }
 
     #[test]

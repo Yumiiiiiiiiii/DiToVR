@@ -1,8 +1,11 @@
 //! Experimental host adapter. Production Core stays unchanged.
 //! All three renderers use these same services, settings, validation and audio.
+pub use ditovr_core::config::ThemePreference as Theme;
+#[cfg(not(feature = "microsoft-store"))]
+use ditovr_core::vr::startup;
 use ditovr_core::{
     audio,
-    config::{self, Config, ThemePreference},
+    config::{self, Config, OverlayAnchor, OverlayMode, ThemePreference},
     diagnostics::{Diagnostics, Source},
     discord::{
         notifier::DiscordRPCNotifier,
@@ -10,19 +13,28 @@ use ditovr_core::{
         receive::{BotStatus, ReceiveControl, ReceiveMode},
     },
     system,
-    vr::{self, XsOverlaySender},
+    vr::{
+        self, XsOverlaySender,
+        overlay_placement::overlay_placement,
+        routing::{OverlayReason, OverlayRoute, OverlayService, OverlayStatus},
+        settings_page::{
+            EditSource, PREVIEW_NOTIFICATION_BODY, PREVIEW_NOTIFICATION_TITLE, SettingsCommand,
+            SettingsHost, SettingsPage, SettingsPatch, SettingsSnapshot, SettingsValues,
+            dispatch_page_command, resolve_save_conflicts,
+        },
+        supervisor::{self, Command, RecoveryPolicy, RecoveryState, RecoveryStatus},
+    },
 };
-pub use ditovr_core::{config::ThemePreference as Theme, discord::receive::ReceiveMode as Receive};
 use serde::{Deserialize, Serialize};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc, watch};
 
 /// メッセージリンクからチャンネルIDだけを取り出す。URLへの通信は行わない。
 /// 現行React版と同じホスト・パス・u64範囲を受け付ける。
@@ -66,6 +78,17 @@ pub fn channel_id_from_input(text: &str) -> Option<String> {
 pub struct View {
     pub discord: u8,
     pub overlay: bool,
+    pub overlay_mode: OverlayMode,
+    pub overlay_anchor: OverlayAnchor,
+    pub overlay_x: f64,
+    pub overlay_y: f64,
+    pub overlay_z: f64,
+    pub overlay_width_m: f64,
+    pub overlay_scale: f64,
+    pub overlay_rotation_deg: f64,
+    pub overlay_opacity: f64,
+    pub overlay_distance_m: f64,
+    pub overlay_status: OverlayStatus,
     pub running: bool,
     pub sound_only: bool,
     pub sound: String,
@@ -81,11 +104,15 @@ pub struct View {
     pub bot_user: String,
     pub bot_status: BotStatus,
     pub auto_exit: bool,
+    pub recovery_policy: RecoveryPolicy,
+    pub recovery_status: RecoveryStatus,
     pub timeout: f64,
     pub max_title: usize,
     pub max_content: usize,
     pub message: String,
     pub error: bool,
+    pub conflict_warning: Option<String>,
+    pub settings_revision: u64,
     pub preview: bool,
     pub received: u64,
     pub sent: u64,
@@ -110,48 +137,283 @@ pub struct Patch {
     pub bot_guild: Option<String>,
     pub bot_user: Option<String>,
     pub auto_exit: Option<bool>,
+    pub overlay_mode: Option<OverlayMode>,
+    pub overlay_anchor: Option<OverlayAnchor>,
+    pub overlay_x: Option<f64>,
+    pub overlay_y: Option<f64>,
+    pub overlay_z: Option<f64>,
+    pub overlay_width_m: Option<f64>,
+    pub overlay_scale: Option<f64>,
+    pub overlay_rotation_deg: Option<f64>,
+    pub overlay_opacity: Option<f64>,
+    pub overlay_distance_m: Option<f64>,
+    pub xsoverlay_recovery: Option<bool>,
+    pub xsoverlay_recovery_only_while_steamvr: Option<bool>,
+    pub xsoverlay_recovery_delay_secs: Option<u32>,
+    pub xsoverlay_recovery_max_restarts: Option<u32>,
     pub timeout: Option<f64>,
     pub max_title: Option<usize>,
     pub max_content: Option<usize>,
+    #[serde(skip)]
+    pub edit_source: Option<EditSource>,
+    #[serde(skip)]
+    pub base_values: Option<SettingsValues>,
 }
 
 struct Services {
+    #[cfg(test)]
+    fake_overlay_instance: Arc<()>,
+    #[cfg(test)]
+    fake_queue: Option<mpsc::Receiver<vr::QueuedNotification>>,
+    #[cfg(test)]
+    fake_notifier_config: Config,
     sender: XsOverlaySender,
-    overlay: Arc<AtomicBool>,
+    overlay: Option<OverlayService>,
+    overlay_mode: OverlayMode,
+    recovery: Option<RecoveryService>,
+    vr_views: Option<mpsc::UnboundedSender<SettingsSnapshot>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    overlay_tasks: Vec<tokio::task::JoinHandle<()>>,
     _instance: Instance,
 }
+
+// Desktop unit tests link Core as a normal dependency, so Core's cfg(test)
+// guards do not apply. Recovery must use an explicitly offline probe/launcher.
+#[cfg(test)]
+struct OfflineProbe;
+#[cfg(test)]
+impl supervisor::ProcessProbe for OfflineProbe {
+    fn snapshot(&self) -> Option<system::VrProcessSnapshot> {
+        Some(system::VrProcessSnapshot::default())
+    }
+}
+#[cfg(test)]
+struct OfflineLauncher;
+#[cfg(test)]
+impl supervisor::XsOverlayLauncher for OfflineLauncher {
+    fn launch(&self) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "Steam launch is disabled in unit tests",
+        ))
+    }
+}
+
 impl Services {
-    async fn stop(self) {
+    async fn stop_receivers(&mut self) {
         for task in &self.tasks {
             task.abort();
         }
-        for task in self.tasks {
+        for task in self.tasks.drain(..) {
             let _ = task.await;
         }
     }
+
+    async fn stop(mut self) -> bool {
+        let recovery = self.recovery.take().map(|recovery| {
+            let RecoveryService { policy, task, .. } = recovery;
+            // Closing the policy channel also invalidates queued launches.
+            drop(policy);
+            task
+        });
+        self.stop_receivers().await;
+        for task in &self.overlay_tasks {
+            task.abort();
+        }
+        for task in self.overlay_tasks {
+            let _ = task.await;
+        }
+        let overlay_stopped = match self.overlay {
+            Some(overlay) => overlay.stop().await,
+            None => true,
+        };
+        if let Some(task) = recovery {
+            let _ = task.await;
+        }
+        overlay_stopped
+    }
+
+    fn detach_recovery_into_tasks(&mut self) {
+        if let Some(RecoveryService { policy, task, .. }) = self.recovery.take() {
+            // Closing the policy channel invalidates queued launches before awaiting stop.
+            drop(policy);
+            self.tasks.push(task);
+        }
+    }
+
+    fn configure_recovery(&mut self, policy: RecoveryPolicy, paused: bool, mode: OverlayMode) {
+        if matches!(mode, OverlayMode::Native | OverlayMode::Disabled) {
+            if let Some(RecoveryService { policy, task, .. }) = self.recovery.take() {
+                drop(policy);
+                task.abort();
+            }
+            return;
+        }
+        if let Some(recovery) = &self.recovery {
+            recovery.policy.send_modify(|previous| {
+                let generation = previous
+                    .generation
+                    .wrapping_add(u64::from(previous.enabled && !policy.enabled));
+                *previous = RecoveryPolicy {
+                    generation,
+                    ..policy
+                };
+            });
+            if !policy.enabled {
+                // Reset Pause even if the policy watch coalesces OFF and ON.
+                recovery.pause.send_replace(false);
+            }
+        } else if policy.enabled {
+            let (policy, config_rx) = watch::channel(policy);
+            let (pause, pause_rx) = watch::channel(paused);
+            let (restart, restart_rx) = mpsc::channel(8);
+            let mut initial_status = inactive_recovery_status(true);
+            if paused {
+                initial_status.state = RecoveryState::Paused;
+            }
+            let (status_tx, status) = watch::channel(initial_status);
+            #[cfg(not(test))]
+            let task = tokio::spawn(supervisor::run_routed(
+                config_rx,
+                pause_rx,
+                restart_rx,
+                status_tx,
+                supervisor::SystemProbe,
+                supervisor::SteamLauncher,
+                self.overlay.as_ref().map(|overlay| overlay.routing.clone()),
+            ));
+            #[cfg(test)]
+            let task = tokio::spawn(supervisor::run_routed(
+                config_rx,
+                pause_rx,
+                restart_rx,
+                status_tx,
+                OfflineProbe,
+                OfflineLauncher,
+                self.overlay.as_ref().map(|overlay| overlay.routing.clone()),
+            ));
+            self.recovery = Some(RecoveryService {
+                policy,
+                pause,
+                restart,
+                status,
+                task,
+            });
+        }
+    }
+
+    fn overlay_status(&self) -> Option<OverlayStatus> {
+        self.overlay
+            .as_ref()
+            .map(|overlay| overlay.routing.status())
+    }
 }
+
+struct RecoveryService {
+    policy: watch::Sender<RecoveryPolicy>,
+    pause: watch::Sender<bool>,
+    restart: mpsc::Sender<supervisor::RestartRequest>,
+    status: watch::Receiver<RecoveryStatus>,
+    task: tokio::task::JoinHandle<()>,
+}
+#[derive(Default)]
+struct SharedDraftState {
+    desktop_unsaved: Option<SettingsPatch>,
+    vr_unsaved: Option<SettingsPatch>,
+    update_gate: Option<Arc<crate::update::UpdateGate>>,
+}
+
 struct Inner {
     cfg: Config,
+    revision: u64,
     services: Option<Services>,
+    recovery_paused: bool,
+    shutting_down: bool,
     message: String,
     error: bool,
+    conflict_warning: Option<String>,
     blocked: bool,
+    /// 起動時の旧設定の移行に失敗している。設定ファイルを作ると以後の移行が無効になるため、作らない。
+    migration_failed: bool,
+}
+/// 操作の結果文言。操作は完了したが、続けて知らせるべき失敗がある場合（保存後の再接続失敗）は `warning`。
+struct Reply {
+    message: String,
+    warning: bool,
+    conflict_warning: Option<String>,
+}
+impl From<&str> for Reply {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            warning: false,
+            conflict_warning: None,
+        }
+    }
+}
+impl From<String> for Reply {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            warning: false,
+            conflict_warning: None,
+        }
+    }
+}
+/// 保存がディスクに成功したあとの再接続の結果と競合警告を、画面へ返す文言にする。
+/// 保存は完了しているので Err にはせず（画面は保存済みとして再同期される）、失敗だけを警告にする。
+fn saved_reply_with_conflict(
+    saved: &str,
+    conflict_warning: Option<String>,
+    reconnect: Result<(), String>,
+) -> Reply {
+    match (conflict_warning, reconnect) {
+        (None, Ok(())) => saved.into(),
+        (None, Err(reason)) => Reply {
+            message: format!("設定は保存しましたが、受信を再開できませんでした。{reason}"),
+            warning: true,
+            conflict_warning: None,
+        },
+        (Some(conflict), Ok(())) => Reply {
+            message: format!("{saved} 警告: {conflict}"),
+            warning: true,
+            conflict_warning: Some(conflict),
+        },
+        (Some(conflict), Err(reason)) => Reply {
+            message: format!(
+                "設定は保存しましたが、受信を再開できませんでした。{reason} 警告: {conflict}"
+            ),
+            warning: true,
+            conflict_warning: Some(conflict),
+        },
+    }
 }
 #[derive(Clone)]
 pub struct Runtime {
-    executor: Arc<tokio::runtime::Runtime>,
+    // Dropping the services signals the native worker before the executor joins it.
     inner: Arc<Mutex<Inner>>,
+    draft_sync: Arc<std::sync::Mutex<SharedDraftState>>,
+    vr_command_wait: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    executor: Arc<tokio::runtime::Runtime>,
     path: Arc<PathBuf>,
     preview: bool,
     /// -debug: XSOverlayへ送らず、Discord受信の診断だけを行う。
     debug: bool,
+    #[cfg(test)]
+    offline_receive: bool,
+    #[cfg(test)]
+    fail_save: Arc<AtomicBool>,
     discord: Arc<AtomicU8>,
     sound_only: Arc<AtomicBool>,
+    notification_timeout: Arc<AtomicU64>,
     control: ReceiveControl,
     whitelist: Arc<AtomicU8>,
     diagnostics: Diagnostics,
     pub exit: Arc<AtomicBool>,
+}
+
+pub struct UpdatePause {
+    pub was_running: bool,
+    pub overlay_stopped: bool,
 }
 pub static OPTIONS: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
 
@@ -162,10 +424,68 @@ pub struct Options {
     pub setup: bool,
     pub launch_mode: Option<bool>,
     pub debug: bool,
+    pub dev: bool,
+    pub overlay_trace: bool,
+}
+
+fn service_executor() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| "バックグラウンド処理を開始できません。".to_string())
+}
+
+#[cfg(feature = "microsoft-store")]
+pub fn unregister_steamvr_startup() -> i32 {
+    0
+}
+
+#[cfg(all(test, feature = "microsoft-store"))]
+#[test]
+fn store_startup_cleanup_is_a_no_op() {
+    assert!(crate::update::store_managed());
+    assert_eq!(unregister_steamvr_startup(), 0);
+}
+
+#[cfg(not(feature = "microsoft-store"))]
+pub fn unregister_steamvr_startup() -> i32 {
+    if cfg!(test) {
+        return 1;
+    }
+    if crate::update::store_managed() {
+        return 0;
+    }
+    if !system::has_unelevated_token() {
+        return 4;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(startup::unregister_for_uninstall());
+        })
+        .is_err()
+    {
+        eprintln!("Cannot start SteamVR startup cleanup");
+        return 1;
+    }
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(startup::State::NotRegistered) => 0,
+        Ok(startup::State::Error(reason)) => {
+            eprintln!("SteamVR startup cleanup: {reason}");
+            1
+        }
+        Ok(_) => 2,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => 3,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => 1,
+    }
 }
 
 impl Runtime {
     pub fn new(options: &Options) -> Result<Self, String> {
+        if cfg!(test) && !options.preview {
+            return Err("実設定へのアクセスはテストでは無効です。".into());
+        }
         let (path, problem) = if options.preview {
             (
                 std::env::temp_dir().join("ditovr-preview-no-writes/config.json"),
@@ -214,6 +534,11 @@ impl Runtime {
         if let Err(message) = result {
             self.executor.block_on(async {
                 let mut inner = self.inner.lock().await;
+                // 起動時の理由（読み込み失敗・移行失敗）は上書きしない。設定が未入力の初回起動では、
+                // 初回案内が出ているので設定エラーとしては表示しない。
+                if inner.blocked || inner.migration_failed || inner.cfg.needs_onboarding() {
+                    return;
+                }
                 inner.message = message;
                 inner.error = true;
             });
@@ -221,7 +546,13 @@ impl Runtime {
     }
     /// 通常起動では画面表示と同時に受信を開始する(設定中の--setupでは停止のまま)。
     pub fn autostart(&self) {
-        if self.preview {
+        // 設定を読めない・旧設定の移行に失敗している間は接続しない（起動時の理由の文言を上書きしないため）。
+        if self.preview
+            || self.executor.block_on(async {
+                let inner = self.inner.lock().await;
+                inner.blocked || inner.migration_failed
+            })
+        {
             return;
         }
         let _ = self.execute("connect", Patch::default());
@@ -239,11 +570,8 @@ impl Runtime {
         if !preview {
             config::set_config_path(path.clone()).map_err(|_| "設定の保存先を設定できません。")?;
         }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|_| "バックグラウンド処理を開始できません。")?;
+        let executor = service_executor()?;
+        let migration_failed = problem.is_some();
         let message = if blocked {
             "設定を復号・読み込みできませんでした。元のファイルは上書きしません。".to_string()
         } else if let Some(problem) = problem {
@@ -253,26 +581,75 @@ impl Runtime {
         } else {
             "設定はこのPCに保存されます。".to_string()
         };
-        let error = blocked;
+        let error = blocked || migration_failed;
         Ok(Self {
             executor: Arc::new(executor),
             path: Arc::new(path),
             preview,
             debug: false,
+            #[cfg(test)]
+            offline_receive: false,
+            #[cfg(test)]
+            fail_save: Arc::new(AtomicBool::new(false)),
             discord: Arc::new(AtomicU8::new(if preview { 2 } else { 0 })),
             sound_only: Arc::new(AtomicBool::new(cfg.notification_sound_only)),
+            notification_timeout: Arc::new(AtomicU64::new(cfg.notification_timeout.to_bits())),
             control: ReceiveControl::new(&cfg),
             whitelist: Arc::new(AtomicU8::new(0)),
             diagnostics: Diagnostics::default(),
             exit: Arc::new(AtomicBool::new(false)),
             inner: Arc::new(Mutex::new(Inner {
                 cfg,
+                revision: 0,
                 services: None,
+                recovery_paused: false,
+                shutting_down: false,
                 message,
                 error,
+                conflict_warning: None,
                 blocked,
+                migration_failed,
             })),
+            draft_sync: Arc::new(std::sync::Mutex::new(SharedDraftState::default())),
+            vr_command_wait: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// 既存の UpdateGate を接続し、VR 側の未保存編集状態を自動更新ゲートへ反映する。
+    pub fn attach_update_gate(&self, gate: Arc<crate::update::UpdateGate>) {
+        let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let vr_editing = sync.vr_unsaved.is_some();
+        gate.set_vr_editing(vr_editing);
+        sync.update_gate = Some(gate);
+    }
+
+    /// デスクトップ側の未保存編集差分を共有する（UI スレッドから非ブロッキングで呼べる）。
+    pub fn publish_desktop_draft(&self, unsaved: Option<SettingsPatch>) {
+        let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+        sync.desktop_unsaved = unsaved.filter(|patch| !patch.is_empty());
+    }
+
+    fn other_unsaved_draft(&self, source: EditSource) -> Option<SettingsPatch> {
+        let sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+        match source {
+            EditSource::Desktop => sync.vr_unsaved.clone(),
+            EditSource::Vr => sync.desktop_unsaved.clone(),
+        }
+    }
+
+    fn clear_unsaved_draft(&self, source: EditSource) {
+        let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+        match source {
+            EditSource::Desktop => {
+                sync.desktop_unsaved = None;
+            }
+            EditSource::Vr => {
+                sync.vr_unsaved = None;
+                if let Some(gate) = &sync.update_gate {
+                    gate.set_vr_editing(false);
+                }
+            }
+        }
     }
     #[cfg(test)]
     pub fn preview_for_test() -> Self {
@@ -295,16 +672,53 @@ impl Runtime {
         }
     }
     pub fn view(&self) -> View {
-        self.executor.block_on(async {
-            let inner = self.inner.lock().await;
+        self.executor
+            .block_on(async { self.view_of(&*self.inner.lock().await) })
+    }
+    pub fn config_path(&self) -> PathBuf {
+        (*self.path).clone()
+    }
+
+    pub fn is_debug(&self) -> bool {
+        self.debug
+    }
+
+    /// 状態ロックを保持したまま画面用の値を作る。操作の結果文言と同じ瞬間の状態を返すために使う。
+    fn view_of(&self, inner: &Inner) -> View {
+        {
             let c = &inner.cfg;
             let d = self.diagnostics.snapshot();
+            let overlay_status = inner
+                .services
+                .as_ref()
+                .and_then(Services::overlay_status)
+                .unwrap_or_else(|| {
+                    OverlayStatus::inactive(if c.overlay_mode == OverlayMode::Disabled {
+                        OverlayReason::Disabled
+                    } else if self.debug && inner.services.is_some() {
+                        OverlayReason::DiagnosticOnly
+                    } else {
+                        OverlayReason::Stopped
+                    })
+                });
             View {
                 discord: self.discord.load(Ordering::Relaxed),
-                overlay: inner
+                overlay: overlay_status.route == Some(OverlayRoute::Xsoverlay)
+                    && overlay_status.ready,
+                overlay_mode: inner
                     .services
                     .as_ref()
-                    .is_some_and(|s| s.overlay.load(Ordering::Relaxed)),
+                    .map_or(c.overlay_mode, |s| s.overlay_mode),
+                overlay_anchor: c.overlay_anchor,
+                overlay_x: c.overlay_x,
+                overlay_y: c.overlay_y,
+                overlay_z: c.overlay_z,
+                overlay_width_m: c.overlay_width_m,
+                overlay_scale: c.overlay_scale,
+                overlay_rotation_deg: c.overlay_rotation_deg,
+                overlay_opacity: c.overlay_opacity,
+                overlay_distance_m: c.overlay_distance_m,
+                overlay_status,
                 running: inner.services.is_some(),
                 sound_only: c.notification_sound_only,
                 sound: c.notification_sound.clone(),
@@ -325,43 +739,117 @@ impl Runtime {
                 bot_user: c.bot_user_id.clone(),
                 bot_status: self.control.bot_status(),
                 auto_exit: c.auto_exit_with_vr,
+                recovery_policy: recovery_policy(c),
+                recovery_status: self.recovery_status(inner),
                 timeout: c.notification_timeout,
                 max_title: c.max_title_length,
                 max_content: c.max_content_length,
                 message: inner.message.clone(),
                 error: inner.error,
+                conflict_warning: inner.conflict_warning.clone(),
+                settings_revision: inner.revision,
                 preview: self.preview,
                 received: d.live.received,
                 sent: d.live.sent,
                 onboarding: c.needs_onboarding(),
                 tests: d.tests.validated + d.tests.sent,
             }
+        }
+    }
+
+    fn recovery_enabled(&self, inner: &Inner) -> bool {
+        inner.cfg.xsoverlay_recovery
+            && !self.preview
+            && !self.debug
+            && recovery_route_selected(inner)
+    }
+
+    fn recovery_status(&self, inner: &Inner) -> RecoveryStatus {
+        let enabled = self.recovery_enabled(inner);
+        let mut status = inactive_recovery_status(enabled);
+        if enabled {
+            if let Some(recovery) = inner.services.as_ref().and_then(|s| s.recovery.as_ref()) {
+                status = *recovery.status.borrow();
+            }
+            if inner.recovery_paused {
+                status.state = RecoveryState::Paused;
+                status.next_attempt_in = None;
+            } else if matches!(
+                status.state,
+                RecoveryState::Paused | RecoveryState::Disabled
+            ) {
+                status = inactive_recovery_status(true);
+            }
+        }
+        status
+    }
+    /// 更新の適用前に受信を止め、止める前に動いていたかを返す。判定と停止を1回のロックで行うため、
+    /// 手動の接続・停止に割り込まれない。設定を読めず受信が始まっていない状態でも成功とし（止めるものが
+    /// 無い）、画面のメッセージは変えない。Call from a worker, never the GUI thread.
+    pub fn pause_for_update(&self) -> UpdatePause {
+        self.executor.block_on(async {
+            let mut inner = self.inner.lock().await;
+            let (was_running, overlay_stopped) = match inner.services.take() {
+                Some(services) => (true, services.stop().await),
+                None => (false, true),
+            };
+            self.discord.store(0, Ordering::SeqCst);
+            UpdatePause {
+                was_running,
+                overlay_stopped: overlay_stopped && !OverlayService::native_worker_active(),
+            }
         })
     }
-    /// 受信サービスが動いているか。Call from a worker, never the GUI thread.
-    pub fn services_running(&self) -> bool {
-        self.executor
-            .block_on(async { self.inner.lock().await.services.is_some() })
+    pub fn start_shutdown(&self) -> tokio::task::JoinHandle<()> {
+        let inner = self.inner.clone();
+        self.executor.spawn(async move {
+            let mut inner = inner.lock().await;
+            inner.shutting_down = true;
+            if let Some(services) = inner.services.take() {
+                services.stop().await;
+            }
+        })
+    }
+    /// 更新を中止したとき、止めていた受信を再開する。失敗した理由は呼び出し側が受け取る。
+    pub fn resume_for_update(&self) -> Result<(), String> {
+        self.executor.block_on(async {
+            let mut inner = self.inner.lock().await;
+            if inner.blocked {
+                return Err("設定ファイルを確認してください。".to_string());
+            }
+            self.connect(&mut inner).await
+        })
     }
     /// Call from a worker, never the GUI thread. Commands serialize against OAuth/settings changes.
     pub fn execute(&self, action: &str, patch: Patch) -> Result<View, String> {
         let result = self.executor.block_on(self.dispatch(action, patch));
+        // 結果文言の反映と、返す View の作成を同じロックで行う。並行する別の操作が文言を上書きしても、
+        // この呼び出しの呼び出し元には、自分の操作の文言と警告が返る。
         self.executor.block_on(async {
             let mut inner = self.inner.lock().await;
-            match &result {
-                Ok(msg) => {
-                    inner.message = msg.clone();
-                    inner.error = false;
+            let result = match result {
+                Ok(reply) => {
+                    inner.message = reply.message;
+                    inner.error = reply.warning;
+                    inner.conflict_warning = reply.conflict_warning;
+                    Ok(self.view_of(&inner))
                 }
                 Err(msg) => {
                     inner.message = msg.clone();
                     inner.error = true;
+                    inner.conflict_warning = None;
+                    Err(msg)
                 }
+            };
+            if matches!(action, "save" | "pause_recovery" | "resume_recovery")
+                && let Some(tx) = inner.services.as_ref().and_then(|s| s.vr_views.as_ref())
+            {
+                let _ = tx.send(vr_settings_snapshot(&self.view_of(&inner), None, false));
             }
-        });
-        result.map(|_| self.view())
+            result
+        })
     }
-    async fn dispatch(&self, action: &str, patch: Patch) -> Result<String, String> {
+    async fn dispatch(&self, action: &str, patch: Patch) -> Result<Reply, String> {
         let mut inner = self.inner.lock().await;
         if inner.blocked {
             return Err("設定ファイルを確認してください。復号失敗時の上書きは行いません。".into());
@@ -374,7 +862,33 @@ impl Runtime {
                 } else {
                     inner.cfg.clone()
                 };
-                apply_patch(&mut c, patch);
+                let source = patch.edit_source.unwrap_or(EditSource::Desktop);
+                let current_saved = SettingsValues::from_config(&c);
+                let incoming_shared = shared_patch_from_runtime_patch(&patch);
+                let other_unsaved = self.other_unsaved_draft(source);
+                let conflict_report = if let Some(base) = patch.base_values.as_ref() {
+                    resolve_save_conflicts(
+                        source,
+                        base,
+                        &current_saved,
+                        &incoming_shared,
+                        other_unsaved.as_ref(),
+                    )
+                } else {
+                    resolve_save_conflicts(
+                        source,
+                        &current_saved,
+                        &current_saved,
+                        &incoming_shared,
+                        other_unsaved.as_ref(),
+                    )
+                };
+                let mut effective_patch = patch;
+                apply_effective_shared_patch(
+                    &mut effective_patch,
+                    &conflict_report.effective_patch,
+                );
+                apply_patch(&mut c, effective_patch);
                 if self.preview {
                     let mut validation = c.clone();
                     validation.client_id = "123".into();
@@ -383,44 +897,114 @@ impl Runtime {
                 } else {
                     c.validate().map_err(String::from)?;
                 }
-                let sound = c.notification_sound.clone();
-                let directory = self.path.parent().unwrap().join("sound-cache");
-                tokio::task::spawn_blocking(move || audio::prepare_sound(&sound, &directory))
-                    .await
-                    .map_err(|_| "音声の検証処理に失敗しました。")?
-                    .map_err(String::from)?;
+                let config_directory = self.config_directory()?;
                 let running = inner.services.is_some();
-                // Await the old OAuth task before replacing credentials. Otherwise
-                // an in-flight refresh could write old tokens into the new profile.
-                if let Some(s) = inner.services.take() {
-                    s.stop().await;
+                let live_recovery_save = running && only_live_changed(&inner.cfg, &c);
+                let retain_overlay = running;
+                if !live_recovery_save {
+                    let sound = c.notification_sound.clone();
+                    let directory = config_directory.join("sound-cache");
+                    tokio::task::spawn_blocking(move || audio::prepare_sound(&sound, &directory))
+                        .await
+                        .map_err(|_| "音声の検証処理に失敗しました。")?
+                        .map_err(String::from)?;
+                    // Await old OAuth tasks before replacing credentials while keeping OverlayService alive.
+                    if let Some(s) = &mut inner.services {
+                        if matches!(c.overlay_mode, OverlayMode::Native | OverlayMode::Disabled) {
+                            s.detach_recovery_into_tasks();
+                        }
+                        s.stop_receivers().await;
+                    }
+                    self.discord.store(0, Ordering::SeqCst);
                 }
-                self.discord.store(0, Ordering::SeqCst);
                 if !self.preview {
-                    std::fs::create_dir_all(self.path.parent().unwrap())
-                        .map_err(|_| "設定フォルダーを作成できません。")?;
-                    config::save_setup_at(&self.path, &c).map_err(
-                        |_| "設定を保存できません。既存設定は維持し、受信を停止しました。",
-                    )?;
-                    c = config::setup_defaults(&self.path)
-                        .map_err(|_| "保存した設定を読み込めません。")?;
+                    if std::fs::create_dir_all(config_directory).is_err() {
+                        if !live_recovery_save && let Some(s) = inner.services.take() {
+                            s.stop().await;
+                        }
+                        return Err("設定フォルダーを作成できません。".into());
+                    }
+                    #[cfg(test)]
+                    let save_failed = self.fail_save.load(Ordering::SeqCst)
+                        || config::save_setup_at(&self.path, &c).is_err();
+                    #[cfg(not(test))]
+                    let save_failed = config::save_setup_at(&self.path, &c).is_err();
+                    if save_failed {
+                        if !live_recovery_save {
+                            if let Some(s) = inner.services.take() {
+                                s.stop().await;
+                            }
+                            return Err(
+                                "設定を保存できません。既存設定は維持し、受信を停止しました。"
+                                    .into(),
+                            );
+                        }
+                        return Err("設定を保存できません。".into());
+                    }
+                    if !live_recovery_save {
+                        c = match config::setup_defaults(&self.path) {
+                            Ok(config) => config,
+                            Err(_) => {
+                                if let Some(s) = inner.services.take() {
+                                    s.stop().await;
+                                }
+                                return Err("保存した設定を読み込めません。".into());
+                            }
+                        };
+                    }
                 }
                 inner.cfg = c;
-                self.control.configure(&inner.cfg);
-                self.sound_only
-                    .store(inner.cfg.notification_sound_only, Ordering::SeqCst);
-                if running {
-                    self.connect(&mut inner).await?;
+                self.notification_timeout
+                    .store(inner.cfg.notification_timeout.to_bits(), Ordering::Relaxed);
+                inner.revision = inner.revision.wrapping_add(1);
+                self.clear_unsaved_draft(source);
+                if !inner.cfg.xsoverlay_recovery {
+                    inner.recovery_paused = false;
                 }
-                Ok(if self.preview {
+                if !live_recovery_save {
+                    self.control.configure(&inner.cfg);
+                    self.sound_only
+                        .store(inner.cfg.notification_sound_only, Ordering::SeqCst);
+                }
+                let saved = if self.preview {
                     "測定用の変更を反映しました。保存・外部送信なし。"
                 } else {
-                    "比較用設定を保存しました。"
-                }
-                .into())
+                    "設定を保存しました。"
+                };
+                // 保存はここまでで完了している。再接続の失敗で保存まで失敗扱いにしない。
+                let reconnect = if live_recovery_save || retain_overlay {
+                    let policy = recovery_policy(&inner.cfg);
+                    let paused = inner.recovery_paused;
+                    let mode = inner.cfg.overlay_mode;
+                    let live_config = inner.cfg.clone();
+                    if let Some(services) = &mut inner.services {
+                        services.overlay_mode = mode;
+                        if !self.debug {
+                            services.configure_recovery(policy, paused, mode);
+                            if let Some(overlay) = &services.overlay {
+                                overlay.configure(&live_config);
+                            }
+                        }
+                    }
+                    if retain_overlay && !live_recovery_save {
+                        self.restart_receivers(&mut inner).await
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                Ok(saved_reply_with_conflict(
+                    saved,
+                    conflict_report.warning_message(),
+                    reconnect,
+                ))
             }
             "onboarding" => {
-                if !self.preview {
+                // 旧設定の移行に失敗して設定ファイルが無いときは、ここでファイルを作らない。作ると次回以降
+                // 「設定がある」とみなされ、旧設定を取り込む再試行が行われなくなる。この起動中だけ閉じる。
+                let keep_migration_retry = inner.migration_failed && !self.path.exists();
+                if !self.preview && !keep_migration_retry {
                     config::complete_onboarding_at(&self.path).map_err(
                         |_| "初回案内の完了を保存できませんでした。保存先を確認してください。",
                     )?;
@@ -442,14 +1026,17 @@ impl Runtime {
                 self.discord.store(0, Ordering::SeqCst);
                 Ok("通知受信を停止しました。".into())
             }
+            "pause_recovery" => self.pause_recovery(&mut inner),
+            "resume_recovery" => self.resume_recovery(&mut inner),
+            "restart_xsoverlay" => self.restart_xsoverlay(&mut inner),
             "test" => {
                 let s = inner
                     .services
                     .as_ref()
-                    .filter(|s| s.overlay.load(Ordering::SeqCst))
-                    .ok_or("XSOverlayに接続してから試してください。")?;
+                    .filter(|s| s.overlay_status().is_some_and(|status| status.ready))
+                    .ok_or("通知オーバーレイに接続してから試してください。")?;
                 let sound = inner.cfg.notification_sound.clone();
-                let directory = self.path.parent().unwrap().join("sound-cache");
+                let directory = self.config_directory()?.join("sound-cache");
                 let sound =
                     tokio::task::spawn_blocking(move || audio::prepare_sound(&sound, &directory))
                         .await
@@ -472,13 +1059,52 @@ impl Runtime {
                     Err("送信キューへ追加できませんでした。接続を確認してください。".into())
                 }
             }
+            "preview_overlay" => {
+                if inner.cfg.notification_sound_only
+                    || !matches!(
+                        inner.cfg.overlay_mode,
+                        OverlayMode::Auto | OverlayMode::Native
+                    )
+                {
+                    return Ok(
+                        "オーバーレイのプレビューは無効設定のため実行しませんでした。".into(),
+                    );
+                }
+                overlay_placement(&inner.cfg, Some(0), Some(0)).map_err(String::from)?;
+                let s = inner
+                    .services
+                    .as_ref()
+                    .filter(|s| {
+                        s.overlay_status().is_some_and(|status| {
+                            status.route == Some(OverlayRoute::Native) && status.ready
+                        })
+                    })
+                    .ok_or("独自オーバーレイに接続してからプレビューしてください。")?;
+                if s.sender
+                    .send_notification(
+                        PREVIEW_NOTIFICATION_TITLE,
+                        PREVIEW_NOTIFICATION_BODY,
+                        None,
+                        "",
+                        0.0,
+                        inner.cfg.notification_timeout,
+                    )
+                    .await
+                {
+                    Ok("オーバーレイの位置プレビューを表示しました。".into())
+                } else {
+                    Err("プレビューを表示できませんでした。接続を確認してください。".into())
+                }
+            }
             "audition" => {
                 let mut c = inner.cfg.clone();
                 apply_patch(&mut c, patch);
                 drop(inner);
-                tokio::task::spawn_blocking(move || audition(&c))
-                    .await
-                    .map_err(|_| "音の再生処理に失敗しました。")??;
+                tokio::task::spawn_blocking(move || {
+                    crate::audio::audition(&c.notification_sound, c.notification_volume)
+                })
+                .await
+                .map_err(|_| "音の再生処理に失敗しました。")??;
                 Ok("このPCでの再生処理が完了しました。VRへの送信はありません。".into())
             }
             "diagnose" => {
@@ -490,6 +1116,7 @@ impl Runtime {
                     vr::create_diagnostic_channel(http.clone(), self.sound_only.clone());
                 let task = tokio::spawn(vr::receive_diagnostic_loop(rx));
                 let mut notifier = DiscordRPCNotifier::new(c, sender, http)
+                    .with_notification_timeout(self.notification_timeout.clone())
                     .with_trace(self.diagnostics.trace(Source::Simulation));
                 notifier.inject_test_notification(false, "1").await;
                 // 送信側（notifier 内）を閉じると、受信ループはキューを処理し終えて自然に終了する。
@@ -501,20 +1128,92 @@ impl Runtime {
             _ => Err("未対応の操作です。".into()),
         }
     }
+    fn pause_recovery(&self, inner: &mut Inner) -> Result<Reply, String> {
+        self.send_recovery_command(inner, Command::Pause, "自動復旧の一時停止を要求しました。")
+    }
+
+    fn resume_recovery(&self, inner: &mut Inner) -> Result<Reply, String> {
+        self.send_recovery_command(inner, Command::Resume, "自動復旧の再開を要求しました。")
+    }
+
+    fn restart_xsoverlay(&self, inner: &mut Inner) -> Result<Reply, String> {
+        self.send_recovery_command(
+            inner,
+            Command::RestartNow,
+            "XSOverlay の起動を要求しました。",
+        )
+    }
+
+    fn send_recovery_command(
+        &self,
+        inner: &mut Inner,
+        command: Command,
+        message: &'static str,
+    ) -> Result<Reply, String> {
+        let recovery = inner
+            .services
+            .as_ref()
+            .and_then(|services| services.recovery.as_ref())
+            .filter(|_| self.recovery_enabled(inner))
+            .ok_or("通知受信中に XSOverlay の自動復旧を有効にしてください。")?;
+        let send_error = "XSOverlay の自動復旧に操作を送信できませんでした。";
+        match command {
+            Command::Pause | Command::Resume => {
+                let paused = command == Command::Pause;
+                recovery.pause.send(paused).map_err(|_| send_error)?;
+                inner.recovery_paused = paused;
+            }
+            Command::RestartNow => {
+                if inner.recovery_paused {
+                    return Err(
+                        "自動復旧の一時停止中は起動できません。先に再開してください。".into(),
+                    );
+                }
+                let routing = inner
+                    .services
+                    .as_ref()
+                    .and_then(|services| services.overlay.as_ref().map(|overlay| &overlay.routing));
+                let request =
+                    supervisor::RestartRequest::capture(recovery.pause.subscribe(), routing)
+                        .ok_or(send_error)?;
+                recovery.restart.try_send(request).map_err(|_| send_error)?;
+            }
+        }
+        Ok(message.into())
+    }
+
+    fn config_directory(&self) -> Result<&Path, &'static str> {
+        self.path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or("設定の保存先を確認できません。")
+    }
+
     async fn connect(&self, inner: &mut Inner) -> Result<(), String> {
+        if inner.shutting_down {
+            return Err("終了処理中です。".into());
+        }
         if self.preview {
             return Err("測定モードでは外部サービスに接続しません。".into());
+        }
+        #[cfg(test)]
+        if !self.offline_receive {
+            return Err("実サービスへの接続はテストでは無効です。".into());
         }
         if inner.services.is_some() {
             return Ok(());
         }
         inner.cfg.validate().map_err(String::from)?;
-        let instance = Instance::acquire()?;
+        let directory = self.config_directory()?.join("sound-cache");
+        #[cfg(test)]
+        let offline_receive = self.offline_receive;
+        #[cfg(not(test))]
+        let offline_receive = false;
+        let instance = Instance::acquire(!offline_receive)?;
         let mut c = config::load_from_path(&self.path, true)
-            .map_err(|_| "比較用設定を読み込めません。先に保存してください。")?;
+            .map_err(|_| "設定を読み込めません。先に保存してください。")?;
         c.log_message_content = false;
         let sound = c.notification_sound.clone();
-        let directory = self.path.parent().unwrap().join("sound-cache");
         c.notification_sound =
             tokio::task::spawn_blocking(move || audio::prepare_sound(&sound, &directory))
                 .await
@@ -522,38 +1221,100 @@ impl Runtime {
                 .map_err(String::from)?;
         self.control.configure(&c);
         let http = http_client()?;
-        let (sender, rx, overlay) = if self.debug {
+        let mut overlay_tasks = Vec::new();
+        #[cfg(test)]
+        let mut fake_queue = None;
+        let (sender, overlay, vr_views) = if self.debug || offline_receive {
             let (sender, rx) = vr::create_diagnostic_channel(http.clone(), self.sound_only.clone());
-            (sender, rx, Arc::new(AtomicBool::new(false)))
-        } else {
-            vr::create_xsoverlay_channel(http.clone(), self.sound_only.clone())
-        };
-        let overlay_copy = overlay.clone();
-        let sender_copy = sender.clone();
-        let debug = self.debug;
-        let mut tasks = vec![tokio::spawn(async move {
-            if debug {
-                vr::receive_diagnostic_loop(rx).await;
+            if !offline_receive {
+                overlay_tasks.push(tokio::spawn(vr::receive_diagnostic_loop(rx)));
             } else {
-                vr::xsoverlay_loop(rx, overlay_copy, sender_copy).await;
+                #[cfg(test)]
+                {
+                    fake_queue = Some(rx);
+                }
             }
-        })];
-        let mut notifier = DiscordRPCNotifier::new(c.clone(), sender.clone(), http.clone())
-            .with_status(self.discord.clone())
-            .with_receive_control(self.control.clone(), self.whitelist.clone())
-            .with_trace(self.diagnostics.trace(Source::Live));
-        tasks.push(tokio::spawn(async move {
-            notifier.start().await;
-        }));
-        if c.receive_mode == ReceiveMode::Auto {
-            tasks.push(tokio::spawn(presence::run(
+            (sender, None, None)
+        } else {
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (view_tx, view_rx) = mpsc::unbounded_channel();
+            let store_managed = crate::update::store_managed();
+            let (sender, overlay) = OverlayService::start_with_audio(
                 c.clone(),
-                http,
-                self.control.clone(),
-            )));
+                http.clone(),
+                self.sound_only.clone(),
+                crate::audio::play_notification,
+                store_managed,
+                cmd_tx,
+                view_rx,
+                self.vr_command_wait.clone(),
+            );
+            let initial_page =
+                SettingsPage::new(SettingsValues::from_config(&c), self.recovery_status(inner));
+            // Spawn outside services.tasks so a SaveSettings command can restart Services
+            // without self-aborting. Dropping OverlayService closes cmd_tx and stops this task.
+            tokio::spawn(run_vr_settings_commands(
+                self.clone(),
+                initial_page,
+                cmd_rx,
+                view_tx.clone(),
+            ));
+            (sender, Some(overlay), Some(view_tx))
+        };
+        let tasks = self.start_receivers(&c, &sender, http, offline_receive);
+        let mut services = Services {
+            #[cfg(test)]
+            fake_overlay_instance: Arc::new(()),
+            #[cfg(test)]
+            fake_queue,
+            #[cfg(test)]
+            fake_notifier_config: c.clone(),
+            sender,
+            overlay,
+            overlay_mode: c.overlay_mode,
+            recovery: None,
+            vr_views,
+            tasks,
+            overlay_tasks,
+            _instance: instance,
+        };
+        if !self.debug {
+            services.configure_recovery(recovery_policy(&c), inner.recovery_paused, c.overlay_mode);
+        }
+        inner.services = Some(services);
+        if let Some(tx) = inner.services.as_ref().and_then(|s| s.vr_views.as_ref()) {
+            let _ = tx.send(vr_settings_snapshot(&self.view_of(inner), None, false));
+        }
+        Ok(())
+    }
+
+    fn start_receivers(
+        &self,
+        c: &Config,
+        sender: &XsOverlaySender,
+        http: reqwest::Client,
+        offline_receive: bool,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut tasks = Vec::new();
+        if !offline_receive {
+            let mut notifier = DiscordRPCNotifier::new(c.clone(), sender.clone(), http.clone())
+                .with_status(self.discord.clone())
+                .with_receive_control(self.control.clone(), self.whitelist.clone())
+                .with_notification_timeout(self.notification_timeout.clone())
+                .with_trace(self.diagnostics.trace(Source::Live));
+            tasks.push(tokio::spawn(async move {
+                notifier.start().await;
+            }));
+            if c.receive_mode == ReceiveMode::Auto {
+                tasks.push(tokio::spawn(presence::run(
+                    c.clone(),
+                    http,
+                    self.control.clone(),
+                )));
+            }
         }
         // --debug は XSOverlay・SteamVR に連動しない受信テスト専用。VR 終了による自動終了は行わない。
-        if c.auto_exit_with_vr && !self.debug {
+        if c.auto_exit_with_vr && !self.debug && !offline_receive {
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
             let exit = self.exit.clone();
             tasks.push(tokio::spawn(system::steamvr_monitor_loop(tx)));
@@ -563,17 +1324,191 @@ impl Runtime {
                 }
             }));
         }
-        inner.services = Some(Services {
-            sender,
-            overlay,
-            tasks,
-            _instance: instance,
-        });
-        Ok(())
+        tasks
+    }
+
+    async fn restart_receivers(&self, inner: &mut Inner) -> Result<(), String> {
+        let result = async {
+            let mut c = config::load_from_path(&self.path, true)
+                .map_err(|_| "設定を読み込めません。先に保存してください。")?;
+            c.log_message_content = false;
+            let directory = self.config_directory()?.join("sound-cache");
+            let sound = c.notification_sound.clone();
+            c.notification_sound =
+                tokio::task::spawn_blocking(move || audio::prepare_sound(&sound, &directory))
+                    .await
+                    .map_err(|_| "音声変換に失敗しました。")?
+                    .map_err(String::from)?;
+            let http = http_client()?;
+            #[cfg(test)]
+            let offline_receive = self.offline_receive;
+            #[cfg(not(test))]
+            let offline_receive = false;
+            let services = inner
+                .services
+                .as_mut()
+                .ok_or("受信サービスが停止しています。")?;
+            services.tasks = self.start_receivers(&c, &services.sender, http, offline_receive);
+            #[cfg(test)]
+            {
+                services.fake_notifier_config = c;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err()
+            && let Some(services) = inner.services.take()
+        {
+            services.stop().await;
+        }
+        result
     }
 }
 
+async fn run_vr_settings_commands(
+    runtime: Runtime,
+    mut page: SettingsPage,
+    mut cmd_rx: mpsc::UnboundedReceiver<SettingsCommand>,
+    view_tx: mpsc::UnboundedSender<SettingsSnapshot>,
+) {
+    while let Some(command) = cmd_rx.recv().await {
+        let mut candidate_page = page.clone();
+        if let SettingsCommand::SaveSettings(patch) = &command {
+            patch.apply_to_values(&mut candidate_page.values);
+        }
+        let runtime_worker = runtime.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        // Runtime::execute calls executor.block_on internally; run on a plain OS thread
+        // so it never panics inside a Tokio worker thread.
+        let spawned = std::thread::Builder::new()
+            .name("vr-settings-cmd".into())
+            .spawn(move || {
+                let result = dispatch_page_command(&runtime_worker, &candidate_page, command);
+                if result.is_err() {
+                    runtime_worker.publish_vr_draft(None);
+                }
+                let error = result.as_ref().err().cloned();
+                let view = result.unwrap_or_else(|_| runtime_worker.view());
+                let current_tx = runtime_worker.executor.block_on(async {
+                    runtime_worker
+                        .inner
+                        .lock()
+                        .await
+                        .services
+                        .as_ref()
+                        .and_then(|s| s.vr_views.clone())
+                });
+                let _ = done_tx.send((view, error, current_tx));
+            });
+        if spawned.is_err() {
+            continue;
+        }
+        let Ok((view, error, current_tx)) = done_rx.await else {
+            continue;
+        };
+        let snapshot = vr_settings_snapshot(&view, error, true);
+        page = page.with_saved_snapshot(
+            snapshot.revision,
+            snapshot.values.clone(),
+            snapshot.recovery_status,
+            snapshot.warning.clone(),
+        );
+        let _ = view_tx.send(snapshot.clone());
+        if let Some(tx) = current_tx
+            && !tx.same_channel(&view_tx)
+        {
+            let _ = tx.send(snapshot);
+        }
+    }
+}
+
+fn vr_settings_snapshot(
+    view: &View,
+    error: Option<String>,
+    command_response: bool,
+) -> SettingsSnapshot {
+    SettingsSnapshot {
+        values: SettingsValues::from(view),
+        revision: view.settings_revision,
+        recovery_status: view.recovery_status,
+        warning: view.conflict_warning.clone(),
+        error,
+        command_response,
+    }
+}
+
+fn recovery_route_selected(inner: &Inner) -> bool {
+    if let Some(status) = inner.services.as_ref().and_then(Services::overlay_status) {
+        return status.route == Some(OverlayRoute::Xsoverlay);
+    }
+    match inner.cfg.overlay_mode {
+        OverlayMode::Xsoverlay => true,
+        OverlayMode::Auto | OverlayMode::Native | OverlayMode::Disabled => false,
+    }
+}
+
+fn recovery_policy(config: &Config) -> RecoveryPolicy {
+    RecoveryPolicy {
+        generation: 0,
+        enabled: config.xsoverlay_recovery,
+        only_while_steamvr: config.xsoverlay_recovery_only_while_steamvr,
+        restart_delay: Duration::from_secs(config.xsoverlay_recovery_delay_secs.into()),
+        max_restarts: config.xsoverlay_recovery_max_restarts,
+    }
+}
+
+fn inactive_recovery_status(enabled: bool) -> RecoveryStatus {
+    RecoveryStatus {
+        state: if enabled {
+            RecoveryState::Idle
+        } else {
+            RecoveryState::Disabled
+        },
+        restarts: 0,
+        next_attempt_in: None,
+    }
+}
+
+#[cfg(test)]
+fn only_recovery_changed(previous: &Config, next: &Config) -> bool {
+    ditovr_core::config::schema::only_recovery_changed(previous, next)
+}
+
+fn only_live_changed(previous: &Config, next: &Config) -> bool {
+    ditovr_core::config::schema::only_live_changed(previous, next)
+}
+
 fn apply_patch(c: &mut Config, p: Patch) {
+    if let Some(mode) = p.overlay_mode {
+        c.overlay_mode = mode;
+    }
+    if let Some(v) = p.overlay_anchor {
+        c.overlay_anchor = v;
+    }
+    if let Some(v) = p.overlay_x {
+        c.overlay_x = v;
+    }
+    if let Some(v) = p.overlay_y {
+        c.overlay_y = v;
+    }
+    if let Some(v) = p.overlay_z {
+        c.overlay_z = v;
+    }
+    if let Some(v) = p.overlay_width_m {
+        c.overlay_width_m = v;
+    }
+    if let Some(v) = p.overlay_scale {
+        c.overlay_scale = v;
+    }
+    if let Some(v) = p.overlay_rotation_deg {
+        c.overlay_rotation_deg = v;
+    }
+    if let Some(v) = p.overlay_opacity {
+        c.overlay_opacity = v;
+    }
+    if let Some(v) = p.overlay_distance_m {
+        c.overlay_distance_m = v;
+    }
     if let Some(v) = p.sound_only {
         c.notification_sound_only = v;
     }
@@ -617,6 +1552,18 @@ fn apply_patch(c: &mut Config, p: Patch) {
     if let Some(v) = p.auto_exit {
         c.auto_exit_with_vr = v;
     }
+    if let Some(v) = p.xsoverlay_recovery {
+        c.xsoverlay_recovery = v;
+    }
+    if let Some(v) = p.xsoverlay_recovery_only_while_steamvr {
+        c.xsoverlay_recovery_only_while_steamvr = v;
+    }
+    if let Some(v) = p.xsoverlay_recovery_delay_secs {
+        c.xsoverlay_recovery_delay_secs = v;
+    }
+    if let Some(v) = p.xsoverlay_recovery_max_restarts {
+        c.xsoverlay_recovery_max_restarts = v;
+    }
     if let Some(v) = p.timeout {
         c.notification_timeout = v;
     }
@@ -627,6 +1574,150 @@ fn apply_patch(c: &mut Config, p: Patch) {
         c.max_content_length = v;
     }
 }
+fn shared_patch_from_runtime_patch(patch: &Patch) -> SettingsPatch {
+    SettingsPatch {
+        overlay_mode: patch.overlay_mode,
+        overlay_anchor: patch.overlay_anchor,
+        overlay_x: patch.overlay_x,
+        overlay_y: patch.overlay_y,
+        overlay_z: patch.overlay_z,
+        overlay_width_m: patch.overlay_width_m,
+        overlay_scale: patch.overlay_scale,
+        overlay_rotation_deg: patch.overlay_rotation_deg,
+        overlay_opacity: patch.overlay_opacity,
+        overlay_distance_m: patch.overlay_distance_m,
+        notification_sound_only: patch.sound_only,
+        notification_volume: patch.volume.map(|v| v / 100.0),
+        notification_timeout: patch.timeout,
+        max_title_length: patch.max_title,
+        max_content_length: patch.max_content,
+        xsoverlay_recovery: patch.xsoverlay_recovery,
+        xsoverlay_recovery_only_while_steamvr: patch.xsoverlay_recovery_only_while_steamvr,
+        xsoverlay_recovery_delay_secs: patch.xsoverlay_recovery_delay_secs,
+        xsoverlay_recovery_max_restarts: patch.xsoverlay_recovery_max_restarts,
+        auto_exit_with_vr: patch.auto_exit,
+    }
+}
+
+fn apply_effective_shared_patch(patch: &mut Patch, effective: &SettingsPatch) {
+    patch.overlay_mode = effective.overlay_mode;
+    patch.overlay_anchor = effective.overlay_anchor;
+    patch.overlay_x = effective.overlay_x;
+    patch.overlay_y = effective.overlay_y;
+    patch.overlay_z = effective.overlay_z;
+    patch.overlay_width_m = effective.overlay_width_m;
+    patch.overlay_scale = effective.overlay_scale;
+    patch.overlay_rotation_deg = effective.overlay_rotation_deg;
+    patch.overlay_opacity = effective.overlay_opacity;
+    patch.overlay_distance_m = effective.overlay_distance_m;
+    patch.sound_only = effective.notification_sound_only;
+    patch.volume = effective.notification_volume.map(|v| v * 100.0);
+    patch.timeout = effective.notification_timeout;
+    patch.max_title = effective.max_title_length;
+    patch.max_content = effective.max_content_length;
+    patch.xsoverlay_recovery = effective.xsoverlay_recovery;
+    patch.xsoverlay_recovery_only_while_steamvr = effective.xsoverlay_recovery_only_while_steamvr;
+    patch.xsoverlay_recovery_delay_secs = effective.xsoverlay_recovery_delay_secs;
+    patch.xsoverlay_recovery_max_restarts = effective.xsoverlay_recovery_max_restarts;
+    patch.auto_exit = effective.auto_exit_with_vr;
+}
+
+impl From<&View> for SettingsValues {
+    fn from(view: &View) -> Self {
+        Self {
+            overlay_mode: view.overlay_mode,
+            overlay_anchor: view.overlay_anchor,
+            overlay_x: view.overlay_x,
+            overlay_y: view.overlay_y,
+            overlay_z: view.overlay_z,
+            overlay_width_m: view.overlay_width_m,
+            overlay_scale: view.overlay_scale,
+            overlay_rotation_deg: view.overlay_rotation_deg,
+            overlay_opacity: view.overlay_opacity,
+            overlay_distance_m: view.overlay_distance_m,
+            notification_sound_only: view.sound_only,
+            notification_volume: view.volume / 100.0,
+            notification_timeout: view.timeout,
+            max_title_length: view.max_title,
+            max_content_length: view.max_content,
+            xsoverlay_recovery: view.recovery_policy.enabled,
+            xsoverlay_recovery_only_while_steamvr: view.recovery_policy.only_while_steamvr,
+            xsoverlay_recovery_delay_secs: view.recovery_policy.restart_delay.as_secs() as u32,
+            xsoverlay_recovery_max_restarts: view.recovery_policy.max_restarts,
+            auto_exit_with_vr: view.auto_exit,
+            notification_sound_configured: !view.sound.is_empty(),
+        }
+    }
+}
+
+impl From<SettingsPatch> for Patch {
+    fn from(patch: SettingsPatch) -> Self {
+        Self {
+            overlay_mode: patch.overlay_mode,
+            overlay_anchor: patch.overlay_anchor,
+            overlay_x: patch.overlay_x,
+            overlay_y: patch.overlay_y,
+            overlay_z: patch.overlay_z,
+            overlay_width_m: patch.overlay_width_m,
+            overlay_scale: patch.overlay_scale,
+            overlay_rotation_deg: patch.overlay_rotation_deg,
+            overlay_opacity: patch.overlay_opacity,
+            overlay_distance_m: patch.overlay_distance_m,
+            sound_only: patch.notification_sound_only,
+            volume: patch.notification_volume.map(|v| v * 100.0),
+            timeout: patch.notification_timeout,
+            max_title: patch.max_title_length,
+            max_content: patch.max_content_length,
+            xsoverlay_recovery: patch.xsoverlay_recovery,
+            xsoverlay_recovery_only_while_steamvr: patch.xsoverlay_recovery_only_while_steamvr,
+            xsoverlay_recovery_delay_secs: patch.xsoverlay_recovery_delay_secs,
+            xsoverlay_recovery_max_restarts: patch.xsoverlay_recovery_max_restarts,
+            auto_exit: patch.auto_exit_with_vr,
+            edit_source: Some(EditSource::Vr),
+            ..Self::default()
+        }
+    }
+}
+
+impl SettingsHost for Runtime {
+    type View = View;
+
+    fn execute_command(&self, command: SettingsCommand) -> Result<Self::View, String> {
+        match command {
+            SettingsCommand::SaveSettings(patch) => self.execute("save", patch.into()),
+            SettingsCommand::PauseRecovery => self.execute("pause_recovery", Patch::default()),
+            SettingsCommand::ResumeRecovery => self.execute("resume_recovery", Patch::default()),
+            SettingsCommand::RestartXsOverlay => {
+                self.execute("restart_xsoverlay", Patch::default())
+            }
+            SettingsCommand::TestNotification => self.execute("test", Patch::default()),
+            SettingsCommand::PreviewOverlay => self.execute("preview_overlay", Patch::default()),
+        }
+    }
+
+    fn save_settings_with_base(
+        &self,
+        base: &SettingsValues,
+        patch: SettingsPatch,
+    ) -> Result<Self::View, String> {
+        let mut runtime_patch: Patch = patch.into();
+        runtime_patch.edit_source = Some(EditSource::Vr);
+        runtime_patch.base_values = Some(base.clone());
+        self.execute("save", runtime_patch)
+    }
+
+    /// VR 側の未保存編集差分を共有し、接続済みの UpdateGate に反映する。
+    fn publish_vr_draft(&self, unsaved: Option<SettingsPatch>) {
+        let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let next = unsaved.filter(|patch| !patch.is_empty());
+        let editing = next.is_some();
+        sync.vr_unsaved = next;
+        if let Some(gate) = &sync.update_gate {
+            gate.set_vr_editing(editing);
+        }
+    }
+}
+
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -636,54 +1727,21 @@ fn http_client() -> Result<reqwest::Client, String> {
         .build()
         .map_err(|_| "HTTP接続を準備できません。".into())
 }
-fn audition(c: &Config) -> Result<(), String> {
-    use rodio::{Decoder, OutputStreamBuilder, Sink, Source, source::SineWave};
-    if c.notification_sound.is_empty()
-        || c.notification_volume <= 0.
-        || !c.notification_volume.is_finite()
-    {
-        return Err("通知音を選び、音量を1%以上にしてください。".into());
-    }
-    audio::validate_sound_path(&c.notification_sound).map_err(String::from)?;
-    let mut stream = OutputStreamBuilder::open_default_stream()
-        .map_err(|_| "Windowsの再生デバイスを開けません。")?;
-    stream.log_on_drop(false);
-    let sink = Sink::connect_new(stream.mixer());
-    sink.set_volume(c.notification_volume.clamp(0., 1.) as f32);
-    if c.notification_sound == "default" {
-        sink.append(
-            SineWave::new(880.)
-                .take_duration(Duration::from_millis(180))
-                .amplify(0.12),
-        );
-        sink.append(
-            SineWave::new(1174.66)
-                .take_duration(Duration::from_millis(240))
-                .amplify(0.10),
-        );
-    } else {
-        let input =
-            std::fs::File::open(&c.notification_sound).map_err(|_| "音声ファイルを開けません。")?;
-        sink.append(
-            Decoder::try_from(input)
-                .map_err(|_| "音声をデコードできません。")?
-                .take_duration(Duration::from_secs(4)),
-        );
-    }
-    sink.sleep_until_end();
-    Ok(())
-}
-
 // 実接続は1プロセスだけ。
 struct Instance(usize);
 impl Instance {
-    fn acquire() -> Result<Self, String> {
+    fn acquire(named: bool) -> Result<Self, String> {
         use windows_sys::Win32::{
             Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::CreateMutexW,
         };
-        let name: Vec<u16> = "Local\\DiToVR-Live\0".encode_utf16().collect();
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        let name_wide: Vec<u16> = "Local\\DiToVR-Live\0".encode_utf16().collect();
+        let name_ptr = if named {
+            name_wide.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name_ptr) };
         if handle.is_null() {
             return Err("多重接続防止を準備できません。".into());
         }
@@ -703,10 +1761,407 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn stopped_services_report_not_running() {
-        // 更新が受信を止める前の状態を記録するために使う。プレビューは接続しない。
-        assert!(!Runtime::preview_for_test().services_running());
+    fn offline_overlay_survives_volume_save_and_mode_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-overlay-generation-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let config = Config {
+            client_id: "123".into(),
+            client_secret: "fixture-secret".into(),
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &config).unwrap();
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.offline_receive = true;
+        runtime
+            .executor
+            .block_on(async { runtime.inner.lock().await.cfg = config });
+        runtime.execute("connect", Patch::default()).unwrap();
+        let generation = runtime.executor.block_on(async {
+            runtime
+                .inner
+                .lock()
+                .await
+                .services
+                .as_ref()
+                .unwrap()
+                .fake_overlay_instance
+                .clone()
+        });
+        runtime.executor.block_on(async {
+            let inner = runtime.inner.lock().await;
+            let services = inner.services.as_ref().unwrap();
+            assert!(
+                services
+                    .sender
+                    .try_send_notification("before", "queued", None, "default", 0.6, 5.0)
+            );
+        });
+        runtime
+            .execute(
+                "save",
+                Patch {
+                    volume: Some(43.0),
+                    timeout: Some(8.0),
+                    sound: Some("default".into()),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        let after_volume = runtime.executor.block_on(async {
+            runtime
+                .inner
+                .lock()
+                .await
+                .services
+                .as_ref()
+                .unwrap()
+                .fake_overlay_instance
+                .clone()
+        });
+        assert!(
+            Arc::ptr_eq(&generation, &after_volume),
+            "volume save replaced the overlay"
+        );
+        runtime.executor.block_on(async {
+            let mut inner = runtime.inner.lock().await;
+            let services = inner.services.as_mut().unwrap();
+            assert_eq!(services.fake_notifier_config.notification_volume, 0.43);
+            assert_eq!(services.fake_notifier_config.notification_timeout, 8.0);
+            assert_eq!(services.fake_notifier_config.notification_sound, "default");
+            assert!(
+                services.fake_queue.as_mut().unwrap().try_recv().is_ok(),
+                "queued notification was lost"
+            );
+            let mut notifier = DiscordRPCNotifier::new(
+                services.fake_notifier_config.clone(),
+                services.sender.clone(),
+                reqwest::Client::new(),
+            );
+            notifier.inject_test_notification(false, "123").await;
+            assert!(
+                services.fake_queue.as_mut().unwrap().try_recv().is_ok(),
+                "new notifier did not use retained queue"
+            );
+        });
+        let backup = dir.join("saved-config.json");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            runtime
+                .execute(
+                    "save",
+                    Patch {
+                        volume: Some(50.0),
+                        ..Patch::default()
+                    }
+                )
+                .is_err()
+        );
+        runtime.executor.block_on(async {
+            let inner = runtime.inner.lock().await;
+            let services = inner.services.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&generation, &services.fake_overlay_instance));
+            assert_eq!(services.fake_notifier_config.notification_volume, 0.43);
+        });
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        runtime
+            .execute(
+                "save",
+                Patch {
+                    overlay_mode: Some(OverlayMode::Native),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        let (after_mode, mode_after_save) = runtime.executor.block_on(async {
+            let inner = runtime.inner.lock().await;
+            let services = inner.services.as_ref().unwrap();
+            (
+                services.fake_overlay_instance.clone(),
+                services.overlay_mode,
+            )
+        });
+        assert!(
+            Arc::ptr_eq(&after_volume, &after_mode),
+            "mode change replaced the overlay host"
+        );
+        assert_eq!(mode_after_save, OverlayMode::Native);
+        runtime.fail_save.store(true, Ordering::SeqCst);
+        assert!(
+            runtime
+                .execute(
+                    "save",
+                    Patch {
+                        volume: Some(55.0),
+                        ..Patch::default()
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            !runtime.view().running,
+            "failed non-live save must stop receiving"
+        );
+        assert_eq!(
+            config::setup_defaults(&path).unwrap().notification_volume,
+            0.43
+        );
+        runtime.fail_save.store(false, Ordering::SeqCst);
+        runtime.execute("connect", Patch::default()).unwrap();
+        runtime.execute("pause", Patch::default()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_exposes_the_policy_without_starting_recovery_or_accepting_commands() {
+        let runtime = Runtime::preview_for_test();
+        let view = runtime
+            .execute(
+                "save",
+                Patch {
+                    xsoverlay_recovery: Some(true),
+                    xsoverlay_recovery_only_while_steamvr: Some(false),
+                    xsoverlay_recovery_delay_secs: Some(5),
+                    xsoverlay_recovery_max_restarts: Some(10),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            view.recovery_policy,
+            RecoveryPolicy {
+                generation: 0,
+                enabled: true,
+                only_while_steamvr: false,
+                restart_delay: Duration::from_secs(5),
+                max_restarts: 10,
+            }
+        );
+        assert_eq!(
+            runtime.view().recovery_status.state,
+            RecoveryState::Disabled
+        );
+        for action in ["pause_recovery", "resume_recovery", "restart_xsoverlay"] {
+            assert!(runtime.execute(action, Patch::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn recovery_only_changes_can_be_applied_without_reconnecting() {
+        let previous = Config::default();
+        let mut next = previous.clone();
+        next.access_token = "dummy-refreshed".into();
+        assert!(!only_recovery_changed(&previous, &next));
+        next.xsoverlay_recovery = true;
+        assert!(only_recovery_changed(&previous, &next));
+        next.auto_exit_with_vr = !previous.auto_exit_with_vr;
+        assert!(!only_recovery_changed(&previous, &next));
+    }
+
+    #[test]
+    fn placement_changes_are_live_but_notification_and_connection_changes_reconnect() {
+        let original = Config::default();
+        let mut changed = original.clone();
+        changed.overlay_anchor = OverlayAnchor::Left;
+        changed.overlay_x = 0.2;
+        changed.overlay_y = 0.3;
+        changed.overlay_z = 0.1;
+        changed.overlay_width_m = 0.7;
+        changed.overlay_scale = 1.2;
+        changed.overlay_rotation_deg = 10.0;
+        changed.overlay_opacity = 0.8;
+        changed.overlay_distance_m = 1.5;
+        changed.xsoverlay_recovery = true;
+        assert!(only_live_changed(&original, &changed));
+        changed.notification_timeout = 7.0;
+        assert!(only_live_changed(&original, &changed));
+        changed.notification_timeout = original.notification_timeout;
+        changed.max_title_length = 80;
+        assert!(!only_live_changed(&original, &changed));
+        changed.max_title_length = original.max_title_length;
+        changed.overlay_mode = OverlayMode::Native;
+        assert!(!only_live_changed(&original, &changed));
+        changed.overlay_mode = original.overlay_mode;
+        changed.client_id = "123".into();
+        assert!(!only_live_changed(&original, &changed));
+    }
+
+    #[test]
+    fn stage_s2_saving_notification_timeout_updates_live_without_restarting_receivers() {
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-live-timeout-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let config = Config {
+            client_id: "123".into(),
+            client_secret: "fixture-secret".into(),
+            notification_timeout: 5.0,
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &config).unwrap();
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.offline_receive = true;
+        runtime
+            .executor
+            .block_on(async { runtime.inner.lock().await.cfg = config });
+        runtime.execute("connect", Patch::default()).unwrap();
+        let generation = runtime.executor.block_on(async {
+            runtime
+                .inner
+                .lock()
+                .await
+                .services
+                .as_ref()
+                .unwrap()
+                .fake_overlay_instance
+                .clone()
+        });
+        let view = runtime
+            .execute(
+                "save",
+                Patch {
+                    timeout: Some(12.0),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(view.timeout, 12.0);
+        assert_eq!(
+            f64::from_bits(runtime.notification_timeout.load(Ordering::Relaxed)),
+            12.0
+        );
+        runtime.executor.block_on(async {
+            let inner = runtime.inner.lock().await;
+            let services = inner.services.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&generation, &services.fake_overlay_instance));
+            // fake_notifier_config is only replaced by restart_receivers; keeping 5.0 proves
+            // receivers were NOT restarted while the shared atomic timeout updated live to 12.0.
+            assert_eq!(services.fake_notifier_config.notification_timeout, 5.0);
+        });
+        runtime.execute("pause", Patch::default()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn save_reports_a_missing_config_directory() {
+        let runtime = Runtime::at(PathBuf::new(), true, None).unwrap();
+        assert_eq!(
+            runtime.execute("save", Patch::default()).err().as_deref(),
+            Some("設定の保存先を確認できません。")
+        );
+    }
+
+    #[test]
+    fn migration_failure_is_reported_as_a_startup_error() {
+        let normal = Runtime::preview_for_test();
+        assert!(!normal.view().error);
+        let message = "旧設定を移行できませんでした。";
+        let runtime =
+            Runtime::at(normal.path.as_ref().clone(), true, Some(message.into())).unwrap();
+        let view = runtime.view();
+        assert!(view.error);
+        assert_eq!(view.message, message);
+    }
+
+    #[test]
+    fn blocked_autostart_preserves_the_startup_error() {
+        let mut runtime = Runtime::preview_for_test();
+        runtime.preview = false;
+        let message = "設定を復号・読み込みできませんでした。";
+        runtime.executor.block_on(async {
+            let mut inner = runtime.inner.lock().await;
+            inner.blocked = true;
+            inner.error = true;
+            inner.message = message.into();
+        });
+        runtime.autostart();
+        let view = runtime.view();
+        assert!(view.error && !view.running);
+        assert_eq!(view.message, message);
+    }
+
+    #[test]
+    fn finishing_onboarding_returns_the_current_connection_state() {
+        let runtime = Runtime::preview_for_test();
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.cfg.onboarding_completed = Some(false);
+        });
+        assert!(runtime.view().onboarding);
+        runtime.discord.store(0, Ordering::SeqCst);
+
+        let view = runtime.execute("onboarding", Patch::default()).unwrap();
+        assert!(!view.onboarding);
+        assert_eq!(view.discord, 0);
+        assert!(!view.running && !view.overlay);
+        assert!(view == runtime.view());
+    }
+
+    #[test]
+    fn a_launch_mode_option_on_a_first_run_is_not_shown_as_a_settings_error() {
+        let r = Runtime::preview_for_test();
+        // 設定が未入力（初回案内が必要）の状態。
+        r.executor
+            .block_on(async { r.inner.lock().await.cfg = Config::default() });
+        let before = r.view();
+        r.apply_launch_mode(true);
+        let after = r.view();
+        assert!(!after.error && after.message == before.message);
+        // 起動時の理由（読み込み失敗・移行失敗）は、起動オプションの失敗で上書きしない。
+        for blocked in [true, false] {
+            r.executor.block_on(async {
+                let mut inner = r.inner.lock().await;
+                inner.blocked = blocked;
+                inner.migration_failed = !blocked;
+                inner.message = "起動時の理由".into();
+                inner.error = true;
+            });
+            r.apply_launch_mode(true);
+            let view = r.view();
+            assert!(view.error && view.message == "起動時の理由");
+        }
+    }
+    #[test]
+    fn a_failed_reconnect_after_saving_is_a_warning_not_a_failed_save() {
+        let done = saved_reply_with_conflict("保存しました。", None, Ok(()));
+        assert!(!done.warning && done.message == "保存しました。");
+        let failed = saved_reply_with_conflict(
+            "保存しました。",
+            None,
+            Err("別のプロセスが接続中です。".into()),
+        );
+        assert!(failed.warning);
+        assert!(failed.message.contains("設定は保存しました"));
+        assert!(failed.message.contains("別のプロセスが接続中です。"));
+    }
+    #[test]
+    fn pausing_for_an_update_reports_the_state_and_keeps_the_screen_message() {
+        let r = Runtime::preview_for_test();
+        let message = r.view().message.clone();
+        // 受信していない（またはプレビュー）ときは「止めるものが無い」として成功する。
+        assert!(!r.pause_for_update().was_running);
+        assert_eq!(r.view().message, message);
+        // 設定を読めない状態でも更新を妨げない（従来は pause が失敗し続け、更新が永久に待機した）。
+        r.executor
+            .block_on(async { r.inner.lock().await.blocked = true });
+        assert!(!r.pause_for_update().was_running);
+        assert_eq!(r.view().message, message);
+        // 受信が動いていなかったので、再開は不要。再開の呼び出しは、読めない設定では失敗を返す。
+        assert!(r.resume_for_update().is_err());
     }
     #[test]
     fn public_view_and_simulation_do_not_expose_credentials_or_count_as_live() {
@@ -743,6 +2198,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ditovr-runtime-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
+        let r = Runtime::at(path.clone(), false, None).unwrap();
+        let initial = r.view();
+        assert!(initial.onboarding && !initial.error);
         let c = Config {
             client_id: "123".into(),
             client_secret: "fixture-secret".into(),
@@ -751,17 +2209,18 @@ mod tests {
             ..Config::default()
         };
         config::save_setup_at(&path, &c).unwrap();
-        let r = Runtime::at(path.clone(), false, None).unwrap();
         config::save_tokens("fixture-access", "fixture-refresh").unwrap();
-        r.execute(
-            "save",
-            Patch {
-                volume: Some(42.),
-                secret: Some(String::new()),
-                ..Patch::default()
-            },
-        )
-        .unwrap();
+        let view = r
+            .execute(
+                "save",
+                Patch {
+                    volume: Some(42.),
+                    secret: Some(String::new()),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(view.message, "設定を保存しました。");
         let saved = config::setup_defaults(&path).unwrap();
         assert_eq!(saved.notification_volume, 0.42);
         assert_eq!(saved.access_token, "fixture-access");
@@ -784,6 +2243,238 @@ mod tests {
         drop(r);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_is_wired_live_and_keeps_pause_across_reconnect_and_update() {
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-recovery-test-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDirectory(dir);
+        let path = dir.0.join("config.json");
+        let config = Config {
+            client_id: "123".into(),
+            client_secret: "fixture-secret".into(),
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &config).unwrap();
+        // Avoid claiming the global OAuth save path used by the credential test.
+        let mut r = Runtime::at(path.clone(), true, None).unwrap();
+        r.preview = false;
+        r.offline_receive = true;
+        r.executor.block_on(async {
+            r.inner.lock().await.cfg = config;
+        });
+        assert!(r.execute("connect", Patch::default()).unwrap().running);
+        r.executor.block_on(async {
+            assert!(
+                r.inner
+                    .lock()
+                    .await
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .recovery
+                    .is_none()
+            );
+        });
+        r.control.set_bot_status(BotStatus::Online);
+        let view = r
+            .execute(
+                "save",
+                Patch {
+                    xsoverlay_recovery: Some(true),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert!(view.running && view.recovery_policy.enabled);
+        assert!(matches!(view.bot_status, BotStatus::Online));
+        let old_status = r.executor.block_on(async {
+            r.inner
+                .lock()
+                .await
+                .services
+                .as_ref()
+                .unwrap()
+                .recovery
+                .as_ref()
+                .unwrap()
+                .status
+                .clone()
+        });
+        let placement_saved = r
+            .execute(
+                "save",
+                Patch {
+                    overlay_width_m: Some(0.7),
+                    overlay_x: Some(0.2),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert!(placement_saved.running);
+        assert!(
+            !old_status.has_changed().is_err(),
+            "placement save replaced Services"
+        );
+        assert!(r.execute("pause_recovery", Patch::default()).is_ok());
+        let after_save = r
+            .execute(
+                "save",
+                Patch {
+                    volume: Some(43.),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert!(after_save.running);
+        assert_eq!(after_save.recovery_status.state, RecoveryState::Paused);
+        assert!(!old_status.has_changed().is_err());
+        assert!(r.pause_for_update().was_running);
+        assert_eq!(r.view().recovery_status.state, RecoveryState::Paused);
+        assert!(r.resume_for_update().is_ok());
+        assert_eq!(r.view().recovery_status.state, RecoveryState::Paused);
+        assert!(matches!(
+            r.execute("restart_xsoverlay", Patch::default()),
+            Err(error) if error.contains("一時停止中")
+        ));
+        let stopped = r.execute("pause", Patch::default()).unwrap();
+        assert!(!stopped.running);
+        assert_eq!(stopped.recovery_status.state, RecoveryState::Paused);
+        let connected = r.execute("connect", Patch::default()).unwrap();
+        assert_eq!(connected.recovery_status.state, RecoveryState::Paused);
+        for enabled in [false, true] {
+            let saved = r
+                .execute(
+                    "save",
+                    Patch {
+                        xsoverlay_recovery: Some(enabled),
+                        ..Patch::default()
+                    },
+                )
+                .unwrap();
+            assert!(saved.running);
+            if enabled {
+                assert!(!matches!(
+                    saved.recovery_status.state,
+                    RecoveryState::Paused | RecoveryState::Disabled
+                ));
+            } else {
+                assert_eq!(saved.recovery_status.state, RecoveryState::Disabled);
+            }
+        }
+        r.executor.block_on(async {
+            let mut status = r
+                .inner
+                .lock()
+                .await
+                .services
+                .as_ref()
+                .unwrap()
+                .recovery
+                .as_ref()
+                .unwrap()
+                .status
+                .clone();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                status.wait_for(|s| {
+                    !matches!(s.state, RecoveryState::Paused | RecoveryState::Disabled)
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+
+        let old_status = r.executor.block_on(async {
+            let inner = r.inner.lock().await;
+            inner
+                .services
+                .as_ref()
+                .unwrap()
+                .recovery
+                .as_ref()
+                .unwrap()
+                .status
+                .clone()
+        });
+        for mode in [
+            OverlayMode::Disabled,
+            OverlayMode::Native,
+            OverlayMode::Xsoverlay,
+        ] {
+            let saved = r
+                .execute(
+                    "save",
+                    Patch {
+                        overlay_mode: Some(mode),
+                        ..Patch::default()
+                    },
+                )
+                .unwrap();
+            assert!(saved.running);
+            assert_eq!(saved.overlay_mode, mode);
+            assert!(old_status.has_changed().is_err());
+            r.executor.block_on(async {
+                let inner = r.inner.lock().await;
+                assert_eq!(
+                    inner.services.as_ref().unwrap().recovery.is_some(),
+                    mode == OverlayMode::Xsoverlay
+                );
+            });
+            if mode != OverlayMode::Xsoverlay {
+                assert_eq!(saved.recovery_status.state, RecoveryState::Disabled);
+                assert!(r.execute("restart_xsoverlay", Patch::default()).is_err());
+            }
+        }
+        assert!(r.pause_for_update().was_running);
+
+        r.debug = true;
+        assert!(r.resume_for_update().is_ok());
+        assert!(r.view().recovery_policy.enabled);
+        assert_eq!(r.view().recovery_status.state, RecoveryState::Disabled);
+        r.executor.block_on(async {
+            assert!(
+                r.inner
+                    .lock()
+                    .await
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .recovery
+                    .is_none()
+            );
+        });
+        for action in ["pause_recovery", "resume_recovery", "restart_xsoverlay"] {
+            assert!(r.execute(action, Patch::default()).is_err());
+        }
+        r.executor.block_on(async {
+            let locked = r.inner.lock().await;
+            let mut shutdown = r.start_shutdown();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut shutdown)
+                    .await
+                    .is_err()
+            );
+            drop(locked);
+            tokio::time::timeout(Duration::from_secs(2), shutdown)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        assert!(!r.view().running);
+        assert!(r.resume_for_update().is_err());
     }
     #[test]
     fn invalid_modes_and_duplicate_allowlist_use_core_validation() {
@@ -809,5 +2500,494 @@ mod tests {
             },
         );
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn vr_settings_page_commands_route_through_runtime_execute_and_preserve_non_vr_config() {
+        use ditovr_core::vr::settings_page::{
+            SettingId, SettingsPage, StepDirection, activate_setting, dispatch_command,
+            set_numeric_setting, step_setting,
+        };
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-vr-settings-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDirectory(dir);
+        let path = dir.0.join("config.json");
+        let initial = Config {
+            client_id: "123".into(),
+            client_secret: "vr-settings-secret".into(),
+            notification_sound: "default".into(),
+            notification_volume: 0.6,
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &initial).unwrap();
+
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.cfg = initial.clone();
+        });
+
+        let view = runtime.view();
+        let mut page = SettingsPage::new(SettingsValues::from(&view), view.recovery_status);
+
+        // Apply VR setting changes through the page model -> SettingsHost -> Runtime::execute.
+        // Default overlay_mode is Xsoverlay; activating OverlayMode steps Xsoverlay -> Auto -> Native.
+        let change = activate_setting(&page, SettingId::OverlayMode).unwrap();
+        let view = dispatch_command(&runtime, change.command.unwrap()).unwrap();
+        assert_eq!(view.overlay_mode, OverlayMode::Auto);
+        page = change
+            .page
+            .with_snapshot(SettingsValues::from(&view), view.recovery_status);
+
+        let change = activate_setting(&page, SettingId::OverlayMode).unwrap();
+        let view = dispatch_command(&runtime, change.command.unwrap()).unwrap();
+        assert_eq!(view.overlay_mode, OverlayMode::Native);
+        page = change
+            .page
+            .with_snapshot(SettingsValues::from(&view), view.recovery_status);
+
+        let change =
+            step_setting(&page, SettingId::OverlayAnchor, StepDirection::Increase).unwrap();
+        let view = dispatch_command(&runtime, change.command.unwrap()).unwrap();
+        assert_eq!(view.overlay_anchor, OverlayAnchor::Left);
+        page = change
+            .page
+            .with_snapshot(SettingsValues::from(&view), view.recovery_status);
+
+        let change = set_numeric_setting(&page, SettingId::OverlayX, 0.5).unwrap();
+        let view = dispatch_command(&runtime, change.command.unwrap()).unwrap();
+        assert_eq!(view.overlay_x, 0.5);
+        page = change
+            .page
+            .with_snapshot(SettingsValues::from(&view), view.recovery_status);
+
+        let change = step_setting(
+            &page,
+            SettingId::NotificationTimeout,
+            StepDirection::Increase,
+        )
+        .unwrap();
+        let view = dispatch_command(&runtime, change.command.unwrap()).unwrap();
+        assert_eq!(view.timeout, 6.0);
+        page = change
+            .page
+            .with_snapshot(SettingsValues::from(&view), view.recovery_status);
+
+        // Persisted on disk via the single existing save path, keeping non-VR settings intact.
+        let saved = config::setup_defaults(&path).unwrap();
+        assert_eq!(saved.overlay_mode, OverlayMode::Native);
+        assert_eq!(saved.overlay_anchor, OverlayAnchor::Left);
+        assert_eq!(saved.overlay_x, 0.5);
+        assert_eq!(saved.notification_timeout, 6.0);
+        assert_eq!(saved.notification_sound, "default");
+        assert_eq!(saved.notification_volume, 0.6);
+        assert_eq!(saved.client_secret, "vr-settings-secret");
+
+        // Out-of-range direct patch is also rejected by Runtime::execute("save") without writing.
+        let before_invalid = std::fs::read(&path).unwrap();
+        assert!(
+            dispatch_command(
+                &runtime,
+                SettingsCommand::SaveSettings(SettingsPatch {
+                    overlay_x: Some(2.5),
+                    ..SettingsPatch::default()
+                }),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before_invalid);
+
+        // Reset VR settings while preserving the overlay mode and non-VR settings.
+        let reset = activate_setting(&page, SettingId::ResetDefaults).unwrap();
+        let view = dispatch_command(&runtime, reset.command.unwrap()).unwrap();
+        let mut expected_defaults = SettingsValues::defaults();
+        expected_defaults.overlay_mode = OverlayMode::Native;
+        expected_defaults.notification_sound_configured = true;
+        assert_eq!(SettingsValues::from(&view), expected_defaults);
+        let restored = config::setup_defaults(&path).unwrap();
+        assert_eq!(restored.overlay_mode, OverlayMode::Native);
+        assert_eq!(restored.overlay_anchor, OverlayAnchor::Hmd);
+        assert_eq!(restored.overlay_x, 0.0);
+        assert_eq!(restored.notification_timeout, 5.0);
+        assert_eq!(restored.notification_sound, "default");
+        assert_eq!(restored.client_secret, "vr-settings-secret");
+
+        // Runtime action commands route through existing Runtime::execute guards.
+        for command in [
+            SettingsCommand::PauseRecovery,
+            SettingsCommand::ResumeRecovery,
+            SettingsCommand::RestartXsOverlay,
+            SettingsCommand::TestNotification,
+        ] {
+            assert!(dispatch_command(&runtime, command).is_err());
+        }
+
+        // Removed SteamVR startup registration actions are rejected without invoking OpenVR.
+        let preview = Runtime::preview_for_test();
+        for action in [
+            "steamvr_startup_status",
+            "register_steamvr_startup",
+            "unregister_steamvr_startup",
+        ] {
+            assert!(preview.execute(action, Patch::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn cross_path_conflicts_warn_preserve_untouched_fields_and_sync_update_gate() {
+        use ditovr_core::vr::settings_page::{
+            SettingId, SettingsPage, dispatch_command, dispatch_page_command, set_numeric_setting,
+        };
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-conflict-test-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDirectory(dir);
+        let path = dir.0.join("config.json");
+        let initial = Config {
+            client_id: "123".into(),
+            client_secret: "conflict-secret".into(),
+            notification_sound: "default".into(),
+            notification_volume: 0.6,
+            notification_timeout: 5.0,
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &initial).unwrap();
+
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.cfg = initial.clone();
+        });
+
+        let gate = Arc::new(crate::update::UpdateGate::default());
+        runtime.attach_update_gate(gate.clone());
+
+        let initial_view = runtime.view();
+        let desktop_base = SettingsValues::from(&initial_view);
+        let page = SettingsPage::new(
+            SettingsValues::from(&initial_view),
+            initial_view.recovery_status,
+        );
+
+        // 1. Desktop has an unsaved edit on timeout = 12.0; VR edits timeout = 8.0.
+        runtime.publish_desktop_draft(Some(SettingsPatch {
+            notification_timeout: Some(12.0),
+            ..SettingsPatch::default()
+        }));
+        let vr_edit = set_numeric_setting(&page, SettingId::NotificationTimeout, 8.0).unwrap();
+        runtime.publish_vr_draft(vr_edit.page.unsaved_patch_if_dirty());
+        assert!(
+            !gate.try_reserve(),
+            "unsaved VR draft blocks auto-update via UpdateGate"
+        );
+
+        // VR saves through the single Runtime::execute("save") path -> succeeds with conflict warning.
+        let vr_saved =
+            dispatch_page_command(&runtime, &vr_edit.page, vr_edit.command.unwrap()).unwrap();
+        assert_eq!(vr_saved.timeout, 8.0);
+        assert!(vr_saved.error);
+        assert!(
+            vr_saved
+                .conflict_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("デスクトップ側") && w.contains("表示時間"))
+        );
+        assert_eq!(vr_saved.settings_revision, 1);
+        assert!(
+            gate.try_reserve(),
+            "saving VR draft clears VR editing on UpdateGate"
+        );
+        gate.release();
+
+        // VR also saves overlay_x = 0.5 (without conflict on Desktop).
+        let page = vr_edit.page.with_saved_snapshot(
+            vr_saved.settings_revision,
+            SettingsValues::from(&vr_saved),
+            vr_saved.recovery_status,
+            vr_saved.conflict_warning.clone(),
+        );
+        let vr_x = set_numeric_setting(&page, SettingId::OverlayX, 0.5).unwrap();
+        let vr_x_saved =
+            dispatch_page_command(&runtime, &vr_x.page, vr_x.command.unwrap()).unwrap();
+        assert_eq!(vr_x_saved.overlay_x, 0.5);
+        assert!(!vr_x_saved.error);
+        assert!(vr_x_saved.conflict_warning.is_none());
+
+        // 2. Desktop saves its stale-base draft: edited timeout = 12.0, untouched overlay_x = 0.0.
+        //    VR's untouched overlay_x = 0.5 is preserved; conflicting timeout = 12.0 is saved with warning.
+        let desktop_saved = runtime
+            .execute(
+                "save",
+                Patch {
+                    timeout: Some(12.0),
+                    overlay_x: Some(0.0),
+                    edit_source: Some(EditSource::Desktop),
+                    base_values: Some(desktop_base),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(desktop_saved.timeout, 12.0);
+        assert_eq!(desktop_saved.overlay_x, 0.5);
+        assert!(desktop_saved.error);
+        assert!(
+            desktop_saved
+                .conflict_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("VR 側") && w.contains("表示時間"))
+        );
+        let on_disk = config::setup_defaults(&path).unwrap();
+        assert_eq!(on_disk.notification_timeout, 12.0);
+        assert_eq!(on_disk.overlay_x, 0.5);
+
+        // 3. PreviewOverlay command is a no-op when disabled or Xsoverlay, and errors when Native is disconnected.
+        let noop_xs = dispatch_command(&runtime, SettingsCommand::PreviewOverlay).unwrap();
+        assert!(!noop_xs.error);
+        assert!(noop_xs.conflict_warning.is_none());
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.conflict_warning = Some("old warning".into());
+        });
+        assert!(runtime.execute("unknown", Patch::default()).is_err());
+        assert!(runtime.view().conflict_warning.is_none());
+
+        runtime
+            .execute(
+                "save",
+                Patch {
+                    overlay_mode: Some(OverlayMode::Disabled),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        let noop_disabled = dispatch_command(&runtime, SettingsCommand::PreviewOverlay).unwrap();
+        assert!(!noop_disabled.error);
+
+        runtime
+            .execute(
+                "save",
+                Patch {
+                    overlay_mode: Some(OverlayMode::Native),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert!(dispatch_command(&runtime, SettingsCommand::PreviewOverlay).is_err());
+    }
+
+    #[test]
+    fn debug_mode_rejects_overlay_test_and_allows_diagnose() {
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-debug-test-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDirectory(dir);
+        let path = dir.0.join("config.json");
+        let config = Config {
+            client_id: "123".into(),
+            client_secret: "debug-secret".into(),
+            notification_sound: "default".into(),
+            notification_volume: 0.6,
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &config).unwrap();
+
+        let mut runtime = Runtime::at(path, true, None).unwrap();
+        runtime.preview = false;
+        runtime.debug = true;
+        runtime.offline_receive = true;
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.cfg = config;
+        });
+
+        let connected = runtime.execute("connect", Patch::default()).unwrap();
+        assert!(connected.running);
+        assert_eq!(
+            connected.overlay_status,
+            OverlayStatus::inactive(OverlayReason::DiagnosticOnly)
+        );
+        assert!(!connected.overlay);
+
+        assert_eq!(
+            runtime.execute("test", Patch::default()).err().as_deref(),
+            Some("通知オーバーレイに接続してから試してください。")
+        );
+        assert_eq!(runtime.view().tests, 0);
+
+        let diagnosed = runtime.execute("diagnose", Patch::default()).unwrap();
+        assert!(diagnosed.tests > 0);
+        assert_eq!(diagnosed.received, 0);
+        assert_eq!(diagnosed.sent, 0);
+
+        let stopped = runtime.execute("pause", Patch::default()).unwrap();
+        assert!(!stopped.running);
+    }
+
+    #[test]
+    fn vr_dashboard_command_task_saves_via_settings_host_and_publishes_updated_view() {
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-vr-cmd-task-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = TestDirectory(dir);
+        let path = dir.0.join("config.json");
+        let initial = Config {
+            client_id: "123".into(),
+            client_secret: "vr-task-secret".into(),
+            notification_sound: "default".into(),
+            notification_volume: 0.6,
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &initial).unwrap();
+
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.cfg = initial.clone();
+        });
+
+        let gate = Arc::new(crate::update::UpdateGate::default());
+        runtime.attach_update_gate(gate.clone());
+
+        let view = runtime.view();
+        let initial_page = SettingsPage::new(SettingsValues::from(&view), view.recovery_status);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (view_tx, mut view_rx) = mpsc::unbounded_channel();
+        let task = runtime.executor.spawn(run_vr_settings_commands(
+            runtime.clone(),
+            initial_page,
+            cmd_rx,
+            view_tx,
+        ));
+
+        // Conflict detection runs through dispatch_page_command when Desktop has an unsaved draft.
+        runtime.publish_desktop_draft(Some(SettingsPatch {
+            notification_timeout: Some(12.0),
+            ..SettingsPatch::default()
+        }));
+        cmd_tx
+            .send(SettingsCommand::SaveSettings(SettingsPatch {
+                overlay_x: Some(0.35),
+                notification_timeout: Some(9.0),
+                ..SettingsPatch::default()
+            }))
+            .unwrap();
+        let updated = runtime
+            .executor
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), view_rx.recv()).await })
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.values.overlay_x, 0.35);
+        assert_eq!(updated.values.notification_timeout, 9.0);
+        assert!(updated.command_response);
+        assert!(
+            updated
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("デスクトップ側"))
+        );
+        assert!(
+            runtime
+                .view()
+                .conflict_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("デスクトップ側") && w.contains("表示時間"))
+        );
+        runtime.publish_desktop_draft(None);
+        let on_disk = config::setup_defaults(&path).unwrap();
+        assert_eq!(on_disk.overlay_x, 0.35);
+        assert_eq!(on_disk.notification_timeout, 9.0);
+        assert_eq!(on_disk.client_secret, "vr-task-secret");
+        assert_eq!(on_disk.notification_sound, "default");
+        assert!(gate.try_reserve());
+        gate.release();
+
+        // Out-of-range save is rejected without overwriting disk and republishes saved values.
+        let bytes_before = std::fs::read(&path).unwrap();
+        cmd_tx
+            .send(SettingsCommand::SaveSettings(SettingsPatch {
+                overlay_x: Some(9.9),
+                ..SettingsPatch::default()
+            }))
+            .unwrap();
+        let reverted = runtime
+            .executor
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), view_rx.recv()).await })
+            .unwrap()
+            .unwrap();
+        assert_eq!(reverted.values.overlay_x, 0.35);
+        assert!(reverted.command_response);
+        assert!(reverted.error.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert!(gate.try_reserve());
+        gate.release();
+
+        cmd_tx.send(SettingsCommand::TestNotification).unwrap();
+        let failed_test = runtime
+            .executor
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), view_rx.recv()).await })
+            .unwrap()
+            .unwrap();
+        assert!(failed_test.command_response);
+        assert!(
+            failed_test
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("接続"))
+        );
+
+        drop(cmd_tx);
+        runtime
+            .executor
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), task).await })
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn stage_s2_notification_timeout_change_is_live() {
+        let original = Config::default();
+        let mut changed = original.clone();
+        changed.notification_timeout = 9.0;
+        assert!(
+            only_live_changed(&original, &changed),
+            "Stage S2 makes notification_timeout live-updatable without receiver restart"
+        );
     }
 }

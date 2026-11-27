@@ -83,8 +83,19 @@ Function .onInit
     StrCpy $Relaunch 1
   ${EndIf}
   ClearErrors
-  ; /ARGS takes the rest of the command line: the original app arguments to relaunch with.
+  ; The desktop updater sends only fixed --flags with no quoting or / switches.
   ${GetOptions} $R0 "/ARGS" $RelaunchArgs
+  ${If} ${Errors}
+    StrCpy $RelaunchArgs ""
+  ${EndIf}
+  trim_relaunch_args:
+    StrCpy $R1 $RelaunchArgs 1
+    StrCmp $R1 " " trim_relaunch_char
+    StrCmp $R1 "$\t" trim_relaunch_char relaunch_args_ready
+  trim_relaunch_char:
+    StrCpy $RelaunchArgs $RelaunchArgs "" 1
+    Goto trim_relaunch_args
+  relaunch_args_ready:
   ClearErrors
   ${If} $PassiveMode = 1
     SetSilent silent
@@ -96,7 +107,7 @@ Function .onInit
 FunctionEnd
 
 Function CloseRunningApp
-  nsExec::ExecToStack 'cmd /c tasklist /NH /FI "IMAGENAME eq DiToVR.exe" | find /I "DiToVR.exe"'
+  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\tasklist.exe" /NH /FI "IMAGENAME eq DiToVR.exe" | "$SYSDIR\find.exe" /I "DiToVR.exe""'
   Pop $0
   Pop $1
   ${If} $0 = 0
@@ -107,7 +118,7 @@ Function CloseRunningApp
       MessageBox MB_OKCANCEL|MB_ICONINFORMATION "DiToVR が実行中です。OK を押すと終了してインストールを続けます。" IDOK +2
       Abort
     ${EndIf}
-    nsExec::Exec 'taskkill /F /IM DiToVR.exe'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM DiToVR.exe'
     Sleep 800
   ${EndIf}
 FunctionEnd
@@ -122,7 +133,7 @@ Function MigratePreviousInstall
     ${EndIf}
     ${If} ${FileExists} "$R8\discord_To_VR.exe"
     ${AndIf} ${FileExists} "$R8\uninstall.exe"
-      nsExec::Exec 'taskkill /F /IM discord_To_VR.exe'
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM discord_To_VR.exe'
       SetOutPath $TEMP
       ExecWait '$\"$R8\uninstall.exe$\" /S /UPDATE _?=$R8' $R9
       ${If} $R9 != 0
@@ -169,7 +180,11 @@ Section "Install"
     ${EndIf}
   ${EndIf}
   ${If} $Relaunch = 1
-    Exec '"$INSTDIR\DiToVR.exe" $RelaunchArgs'
+    ${If} $RelaunchArgs == ""
+      Exec '"$INSTDIR\DiToVR.exe"'
+    ${Else}
+      Exec '"$INSTDIR\DiToVR.exe" $RelaunchArgs'
+    ${EndIf}
   ${EndIf}
 SectionEnd
 
@@ -196,7 +211,32 @@ Function un.ConfirmLeave
 FunctionEnd
 
 Section "Uninstall"
-  nsExec::Exec 'taskkill /F /IM DiToVR.exe'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM DiToVR.exe'
+  Pop $R0
+  ${If} $R0 <> 0
+    DetailPrint "taskkill did not confirm DiToVR shutdown (status $R0)."
+  ${EndIf}
+  ${If} $UpdateMode <> 1
+    ${AndIf} ${FileExists} "$INSTDIR\DiToVR.exe"
+    ClearErrors
+    ExecWait '"$INSTDIR\DiToVR.exe" --unregister-startup' $R0
+    ${If} ${Errors}
+      DetailPrint "Could not start SteamVR startup cleanup."
+    ${ElseIf} $R0 = 2
+      DetailPrint "SteamVR startup cleanup deferred or unavailable."
+    ${ElseIf} $R0 = 3
+      DetailPrint "SteamVR startup cleanup timed out."
+    ${ElseIf} $R0 = 4
+      DetailPrint "SteamVR startup cleanup requires an unelevated user token."
+    ${ElseIf} $R0 <> 0
+      DetailPrint "SteamVR startup cleanup failed (exit code $R0)."
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
+  ${If} $UpdateMode <> 1
+    ; Best effort after the cleanup process has exited.
+    Delete "$LOCALAPPDATA\DiToVR.steamvr-startup.lock"
+  ${EndIf}
   Delete "$INSTDIR\DiToVR.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_AUDIO_NOTICES.txt"

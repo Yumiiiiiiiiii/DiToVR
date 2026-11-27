@@ -84,6 +84,9 @@ impl DiscordIPC {
 
     pub async fn connect(&mut self) -> bool {
         self.close();
+        if cfg!(test) {
+            return false;
+        }
         for i in 0..10 {
             let pipe_path = format!(r"\\.\pipe\discord-ipc-{}", i);
             if let Ok(client) = ClientOptions::new().open(&pipe_path) {

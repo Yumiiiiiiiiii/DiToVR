@@ -1,7 +1,10 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
+const APP_ICON_RESOURCE_ID: u16 = 1;
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/icons/icon.ico");
+    println!("cargo:rustc-env=DITOVR_APP_ICON_RESOURCE_ID={APP_ICON_RESOURCE_ID}");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {
@@ -9,7 +12,7 @@ fn main() {
     }
 
     // GPUI loads icon resource 1 for the Windows window class. Reuse the
-    // production ICO so Explorer, Alt+Tab and the window share its identity.
+    // production ICO so Explorer, Alt+Tab, the window, and the tray icon share its identity.
     let icon =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets/icons/icon.ico");
     assert!(icon.is_file(), "Production DiToVR icon is required");
@@ -19,7 +22,7 @@ fn main() {
     fs::write(
         &resource,
         format!(
-            "1 ICON \"{}\"\n",
+            "{APP_ICON_RESOURCE_ID} ICON \"{}\"\n",
             icon.display().to_string().replace('\\', "/")
         ),
     )

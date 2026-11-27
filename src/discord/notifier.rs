@@ -7,7 +7,7 @@ use crate::vr::XsOverlaySender;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -93,7 +93,126 @@ fn notification_content(message: &Value, data: &Value) -> String {
     String::new()
 }
 
-pub(super) fn safe_text(text: &str, max_chars: usize) -> String {
+fn global_avatar_url(author: &Value) -> Option<String> {
+    let id = author
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()))?;
+    let hash = author
+        .get("avatar")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })?;
+    Some(format!(
+        "https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"
+    ))
+}
+
+/// Returns the native sender name, its icon URL and the name's source for tracing.
+fn sender_profile(message: &Value, data: &Value) -> (String, String, &'static str) {
+    let author = message.get("author").unwrap_or(&Value::Null);
+    let member = message
+        .get("member")
+        .filter(|value| value.is_object())
+        .or_else(|| data.get("member"))
+        .unwrap_or(&Value::Null);
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let (name, source) = text(member, "nick")
+        .or_else(|| text(message, "nick"))
+        .map(|name| (name, crate::vr::SENDER_SOURCE_RPC_MEMBER))
+        .or_else(|| text(author, "global_name").map(|name| (name, "global")))
+        .unwrap_or_else(|| {
+            let name = text(author, "username").unwrap_or_else(|| "ユーザー".into());
+            (name, "username")
+        });
+    let id = author
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()));
+    let guild = message
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("guild_id").and_then(Value::as_str))
+        .filter(|value| !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()));
+    fn hash(value: Option<&Value>) -> Option<&str> {
+        value
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    }
+    let icon = match (guild, id, hash(member.get("avatar"))) {
+        (Some(guild), Some(id), Some(avatar)) => format!(
+            "https://cdn.discordapp.com/guilds/{guild}/users/{id}/avatars/{avatar}.png?size=64"
+        ),
+        _ => global_avatar_url(author).unwrap_or_else(|| {
+            data.get("icon_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        }),
+    };
+    (name, icon, source)
+}
+
+fn bot_profile_request(
+    message: &Value,
+    data: &Value,
+    config: &Config,
+) -> Option<crate::vr::avatar::BotRequest> {
+    let member = message
+        .get("member")
+        .filter(|value| value.is_object())
+        .or_else(|| data.get("member").filter(|value| value.is_object()));
+    let nick_missing = message
+        .get("nick")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .is_none()
+        && member
+            .and_then(|value| value.get("nick"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .is_none();
+    let avatar_missing = member
+        .and_then(|value| value.get("avatar"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .is_none();
+    let guild = message
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("guild_id").and_then(Value::as_str));
+    let author_id = message
+        .get("author")
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str);
+    guild
+        .filter(|guild| {
+            *guild == config.bot_guild_id
+                && !guild.is_empty()
+                && guild.bytes().all(|b| b.is_ascii_digit())
+        })
+        .zip(author_id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|_| !config.bot_token.is_empty() && (nick_missing || avatar_missing))
+        .map(|(guild, user)| crate::vr::avatar::BotRequest {
+            guild: guild.to_string(),
+            user: user.to_string(),
+            token: config.bot_token.clone(),
+            nick_missing,
+            avatar_missing,
+        })
+}
+
+pub(crate) fn safe_text(text: &str, max_chars: usize) -> String {
     // Prevent terminal control sequences and XSOverlay rich-text instructions.
     let mut chars = text
         .chars()
@@ -158,6 +277,7 @@ pub struct DiscordRPCNotifier {
     status: Arc<AtomicU8>,
     receive_control: ReceiveControl,
     whitelist_status: Arc<AtomicU8>,
+    notification_timeout: Arc<AtomicU64>,
     trace: Option<Trace>,
 }
 
@@ -177,9 +297,11 @@ impl DiscordRPCNotifier {
         self.handle_notification(serde_json::json!({"channel_id": channel, "title":"Discord 受信テスト", "message":{"id":uuid::Uuid::new_v4().to_string(), "author":{"id":"diagnostic-dummy","username":"テスト用サンプル"}, "content":"これはダミーの受信通知です。"}}), if raw { EVT_MESSAGE_CREATE } else { EVT_NOTIFICATION_CREATE }).await;
     }
     pub fn new(config: Config, xs_sender: XsOverlaySender, http_client: Client) -> Self {
+        let notification_timeout = Arc::new(AtomicU64::new(config.notification_timeout.to_bits()));
         Self {
             receive_control: ReceiveControl::new(&config),
             whitelist_status: Arc::new(AtomicU8::new(0)),
+            notification_timeout,
             trace: None,
             ipc: DiscordIPC::new(),
             config,
@@ -207,6 +329,23 @@ impl DiscordRPCNotifier {
         self.receive_control = control;
         self.whitelist_status = whitelist_status;
         self
+    }
+
+    pub fn with_notification_timeout(mut self, timeout: Arc<AtomicU64>) -> Self {
+        self.notification_timeout = timeout;
+        self
+    }
+
+    fn notification_timeout(&self) -> f64 {
+        let value = f64::from_bits(self.notification_timeout.load(Ordering::Relaxed));
+        if crate::config::schema::SettingKey::NotificationTimeout
+            .number_spec()
+            .contains_config(value)
+        {
+            value
+        } else {
+            self.config.notification_timeout
+        }
     }
 
     /// パケットを1フレーム受信する（保留中のイベントキューがあればそれを優先して返す）
@@ -331,6 +470,9 @@ impl DiscordRPCNotifier {
         &self,
         params: &[(&str, &str)],
     ) -> Result<(String, String), AuthFailure> {
+        if cfg!(test) {
+            return Err(AuthFailure::Retry(RETRY_DELAY));
+        }
         let response = self
             .http_client
             .post(DISCORD_TOKEN_URL)
@@ -585,6 +727,13 @@ impl DiscordRPCNotifier {
             }
         }
 
+        // 内容が空のイベントは、表示モードでも通知音のみでも鳴らさず、ID も消費しない。
+        let mut content = notification_content(message, &data);
+        if content.is_empty() {
+            self.record(Outcome::FilteredEmpty);
+            return;
+        }
+
         if self.xs_sender.sound_only_mode() {
             if let Some(id) = message_id {
                 self.seen_message_ids.insert(id);
@@ -597,46 +746,47 @@ impl DiscordRPCNotifier {
                     None,
                     &self.config.notification_sound,
                     self.config.notification_volume,
-                    self.config.notification_timeout,
+                    self.notification_timeout(),
                 )
                 .await;
             return;
         }
 
-        let sender_name = author
-            .get("global_name")
+        let (sender_name, icon_url, sender_source) = sender_profile(message, &data);
+        let member = message
+            .get("member")
+            .filter(|value| value.is_object())
+            .or_else(|| data.get("member").filter(|value| value.is_object()));
+        let guild = message
+            .get("guild_id")
             .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-            .or_else(|| author.get("username").and_then(Value::as_str))
-            .unwrap_or("ユーザー");
+            .or_else(|| data.get("guild_id").and_then(Value::as_str));
+        let bot = bot_profile_request(message, &data, &self.config);
+        // Field presence only: never the names, IDs, hashes or URLs themselves.
+        crate::vr::overlay_trace::log(|| {
+            format!(
+                "rpc_fields message_nick={} member_nick={} member_avatar={} guild_id={} author_avatar={} author_global_name={} icon_url={} member_lookup_needed={}",
+                message.get("nick").and_then(Value::as_str).is_some(),
+                member.and_then(|value| value.get("nick")).and_then(Value::as_str).is_some(),
+                member.and_then(|value| value.get("avatar")).and_then(Value::as_str).is_some(),
+                guild.is_some(),
+                author.get("avatar").and_then(Value::as_str).is_some(),
+                author.get("global_name").and_then(Value::as_str).is_some(),
+                data.get("icon_url").and_then(Value::as_str).is_some(),
+                bot.is_some(),
+            )
+        });
 
-        let icon_url = if let (Some(id), Some(avatar)) = (
-            author.get("id").and_then(|i| i.as_str()),
-            author.get("avatar").and_then(|a| a.as_str()),
-        ) {
-            format!("https://cdn.discordapp.com/avatars/{}/{}.png", id, avatar)
-        } else {
-            data.get("icon_url")
-                .and_then(|u| u.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-
-        let mut title = data
+        let raw_title = data
             .get("title")
             .and_then(Value::as_str)
             .filter(|title| !title.is_empty())
-            .unwrap_or(sender_name)
-            .to_string();
-        let mut content = notification_content(message, &data);
-        if content.is_empty() {
-            self.record(Outcome::FilteredEmpty);
-            return;
-        }
+            .unwrap_or(&sender_name);
+        let distinct_title = raw_title != sender_name;
         if let Some(id) = message_id {
             self.seen_message_ids.insert(id);
         }
-        title = safe_text(&title, self.config.max_title_length);
+        let title = safe_text(raw_title, self.config.max_title_length);
         content = safe_text(&content, self.config.max_content_length);
         if let Some(context) = self.notification_context(&data, message, channel).await {
             content = format!("{context}\n{content}");
@@ -648,13 +798,20 @@ impl DiscordRPCNotifier {
             println!("📩 [受信] Discord 通知");
         }
         sender
-            .send_notification(
+            .send_notification_with_sender(
                 &title,
                 &content,
                 Some(&icon_url),
                 &self.config.notification_sound,
                 self.config.notification_volume,
-                self.config.notification_timeout,
+                self.notification_timeout(),
+                crate::vr::NativeSender {
+                    name: &safe_text(&sender_name, 256),
+                    source: sender_source,
+                    distinct_title,
+                    icon_fallback: global_avatar_url(author).as_deref(),
+                    bot,
+                },
             )
             .await;
     }
@@ -845,6 +1002,52 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    #[test]
+    fn sender_profile_prefers_guild_then_global_then_default() {
+        let data = serde_json::json!({"guild_id":"123"});
+        let message = serde_json::json!({"author":{"id":"456","username":"user","global_name":"global","avatar":"globalhash"},"member":{"nick":"guild name","avatar":"guildhash"}});
+        let (name, icon, source) = sender_profile(&message, &data);
+        assert_eq!(
+            (name.as_str(), source),
+            ("guild name", crate::vr::SENDER_SOURCE_RPC_MEMBER)
+        );
+        assert_eq!(
+            icon,
+            "https://cdn.discordapp.com/guilds/123/users/456/avatars/guildhash.png?size=64"
+        );
+        let global = serde_json::json!({"author":{"id":"456","username":"user","global_name":"global","avatar":"globalhash"}});
+        let (name, icon, source) = sender_profile(&global, &data);
+        assert_eq!((name.as_str(), source), ("global", "global"));
+        assert_eq!(
+            icon,
+            "https://cdn.discordapp.com/avatars/456/globalhash.png?size=64"
+        );
+        let fallback = serde_json::json!({"author":{"username":"user"}});
+        assert_eq!(
+            sender_profile(&fallback, &data),
+            ("user".into(), "".into(), "username")
+        );
+    }
+
+    #[test]
+    fn bot_profile_lookup_requires_matching_configured_guild_and_missing_member_fields() {
+        let mut config = Config {
+            bot_guild_id: "123".into(),
+            bot_token: "test-only-token".into(),
+            ..Config::default()
+        };
+        let message = serde_json::json!({"guild_id":"123","author":{"id":"456"}});
+        assert!(bot_profile_request(&message, &Value::Null, &config).is_some());
+        config.bot_guild_id = "999".into();
+        assert!(bot_profile_request(&message, &Value::Null, &config).is_none());
+        config.bot_guild_id = "123".into();
+        config.bot_token.clear();
+        assert!(bot_profile_request(&message, &Value::Null, &config).is_none());
+        config.bot_token = "test-only-token".into();
+        let complete = serde_json::json!({"guild_id":"123","author":{"id":"456"},"member":{"nick":"n","avatar":"a"}});
+        assert!(bot_profile_request(&complete, &Value::Null, &config).is_none());
+    }
 
     #[tokio::test]
     async fn ipc_receive_diagnostics_work_without_an_overlay_connection() {
@@ -1254,6 +1457,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sound_only_mode_stays_silent_for_an_empty_event_and_keeps_its_id() {
+        let (sender, mut rx, connected) =
+            crate::vr::create_xsoverlay_channel(Client::new(), Arc::new(AtomicBool::new(true)));
+        connected.store(true, Ordering::SeqCst);
+        let mut notifier = DiscordRPCNotifier::new(
+            Config {
+                whitelist_channel_ids: vec!["100".into()],
+                receive_mode: super::super::receive::ReceiveMode::Whitelist,
+                notification_sound_only: true,
+                ..Config::default()
+            },
+            sender,
+            Client::new(),
+        );
+        let event = |content: &str| {
+            serde_json::json!({
+                "channel_id": "100",
+                "message": {"id": "301", "author": {"id": "302", "username": "Example"}, "content": content}
+            })
+        };
+        notifier
+            .handle_notification(event(""), "MESSAGE_CREATE")
+            .await;
+        assert!(rx.try_recv().is_err(), "an empty event must not ring");
+        notifier
+            .handle_notification(event("hello"), "MESSAGE_CREATE")
+            .await;
+        assert!(
+            rx.try_recv().is_ok(),
+            "the same id rings once it has content"
+        );
+        notifier
+            .handle_notification(event("hello"), "MESSAGE_CREATE")
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "a delivered id is still a duplicate"
+        );
+    }
+
+    #[tokio::test]
     async fn rpc_message_wrappers_keep_authors_deduplicate_and_skip_blocked_messages() {
         let (sender, mut rx, connected) =
             crate::vr::create_xsoverlay_channel(Client::new(), Arc::new(AtomicBool::new(false)));
@@ -1470,5 +1714,102 @@ mod tests {
             .unwrap();
         assert_eq!(event["data"]["id"], "notification");
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn notification_timeout_updates_live_without_restarting_notifier() {
+        let cfg = Config {
+            notification_timeout: 5.0,
+            ..Config::default()
+        };
+        let timeout_shared = Arc::new(AtomicU64::new(cfg.notification_timeout.to_bits()));
+        let (sender, mut rx) =
+            crate::vr::create_diagnostic_channel(Client::new(), Arc::new(AtomicBool::new(false)));
+        let mut notifier = DiscordRPCNotifier::new(cfg, sender, Client::new())
+            .with_notification_timeout(timeout_shared.clone());
+
+        notifier.inject_test_notification(false, "100").await;
+        let first = rx.recv().await.expect("first notification queued");
+        assert_eq!(first.duration, 5.0);
+
+        timeout_shared.store(12.0_f64.to_bits(), Ordering::Relaxed);
+        notifier.inject_test_notification(false, "100").await;
+        let second = rx.recv().await.expect("second notification queued");
+        assert_eq!(second.duration, 12.0);
+    }
+
+    #[tokio::test]
+    async fn long_sender_name_does_not_duplicate_into_native_card_body() {
+        let long_name = "very_long_sender_name_exceeding_title_limit";
+        let cfg = Config {
+            max_title_length: 10,
+            ..Config::default()
+        };
+        let (sender, mut rx) =
+            crate::vr::create_diagnostic_channel(Client::new(), Arc::new(AtomicBool::new(false)));
+        let mut notifier = DiscordRPCNotifier::new(cfg, sender, Client::new());
+
+        // No explicit title: title falls back to sender_name and is truncated to max_title_length.
+        notifier
+            .handle_notification(
+                serde_json::json!({
+                    "channel_id": "100",
+                    "body": "hello world",
+                    "message": {
+                        "id": "m1",
+                        "content": "hello world",
+                        "author": { "id": "42", "global_name": long_name, "username": "u" }
+                    }
+                }),
+                EVT_NOTIFICATION_CREATE,
+            )
+            .await;
+        let queued = rx.recv().await.expect("first notification queued");
+        assert_eq!(queued.title, "very_long_...");
+        let (card_title, card_content) = crate::vr::routing::native_card_texts(&queued);
+        assert_eq!(card_title, long_name);
+        assert_eq!(card_content, "hello world");
+
+        // Explicit title equal to raw sender_name: still not duplicated into body.
+        notifier
+            .handle_notification(
+                serde_json::json!({
+                    "channel_id": "100",
+                    "title": long_name,
+                    "body": "second body",
+                    "message": {
+                        "id": "m2",
+                        "content": "second body",
+                        "author": { "id": "42", "global_name": long_name, "username": "u" }
+                    }
+                }),
+                EVT_NOTIFICATION_CREATE,
+            )
+            .await;
+        let queued = rx.recv().await.expect("second notification queued");
+        let (card_title, card_content) = crate::vr::routing::native_card_texts(&queued);
+        assert_eq!(card_title, long_name);
+        assert_eq!(card_content, "second body");
+
+        // Distinct raw title: preserved at the top of the body.
+        notifier
+            .handle_notification(
+                serde_json::json!({
+                    "channel_id": "100",
+                    "title": "Announcements",
+                    "body": "third body",
+                    "message": {
+                        "id": "m3",
+                        "content": "third body",
+                        "author": { "id": "42", "global_name": long_name, "username": "u" }
+                    }
+                }),
+                EVT_NOTIFICATION_CREATE,
+            )
+            .await;
+        let queued = rx.recv().await.expect("third notification queued");
+        let (card_title, card_content) = crate::vr::routing::native_card_texts(&queued);
+        assert_eq!(card_title, long_name);
+        assert_eq!(card_content, "Announceme...\nthird body");
     }
 }
