@@ -36,6 +36,8 @@ pub use openvr::{
 const XSOVERLAY_WS_URL: &str = "ws://127.0.0.1:42070/?client=DiToVR";
 const SENDER_NAME: &str = "DiToVR";
 const QUEUE_CAPACITY: usize = 64;
+/// 受け取ってから配信できる時間。過ぎた通知は表示しない。
+pub(crate) const DELIVERY_WINDOW: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const XSOVERLAY_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
@@ -45,7 +47,9 @@ pub fn notification_audio_path(sound: &str) -> io::Result<String> {
     if matches!(sound, "" | "default" | "error" | "warning") {
         return Ok(sound.into());
     }
-    let path = Path::new(sound);
+    let resolved = crate::audio::pin_notification_sound(sound)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let path = Path::new(&resolved);
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -168,6 +172,11 @@ impl QueuedNotification {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn expires_in(&self) -> Duration {
+        self.expires.saturating_duration_since(Instant::now())
+    }
+
     /// Exercises queued policy and output constraints without network, file reads or playback.
     pub fn validate_without_sending(mut self) {
         if !self.check_delivery() {
@@ -278,6 +287,7 @@ pub struct XsOverlaySender {
     is_connected: Arc<AtomicBool>,
     sound_only: Arc<AtomicBool>,
     gate: Option<crate::discord::receive::NotificationGate>,
+    received_at: Option<Instant>,
     trace: Option<Trace>,
     diagnostic_only: bool,
     routing: Option<routing::OverlayRouting>,
@@ -310,6 +320,13 @@ impl XsOverlaySender {
     pub fn with_notification_gate(&self, gate: crate::discord::receive::NotificationGate) -> Self {
         let mut sender = self.clone();
         sender.gate = Some(gate);
+        sender
+    }
+
+    /// 保留後に投入する通知の期限を、投入時ではなく受信時刻から数える。
+    pub(crate) fn with_received_at(&self, received_at: Instant) -> Self {
+        let mut sender = self.clone();
+        sender.received_at = Some(received_at);
         sender
     }
 
@@ -375,14 +392,20 @@ impl XsOverlaySender {
             self.record(Outcome::DropPolicy);
             return false;
         }
+        let age = self.received_at.map_or(Duration::ZERO, |at| at.elapsed());
+        let remaining = DELIVERY_WINDOW.saturating_sub(age);
+        if remaining.is_zero() {
+            self.record(Outcome::DropExpired);
+            return false;
+        }
         let selection = self.routing.as_ref().map(routing::OverlayRouting::borrow);
         let expires = if let Some(queue) = selection
             .as_deref()
             .and_then(routing::Selection::native_queue)
         {
-            Instant::from_std(queue.now() + Duration::from_secs(15))
+            Instant::from_std(queue.now() + remaining)
         } else {
-            Instant::now() + Duration::from_secs(15)
+            Instant::now() + remaining
         };
         let mut notification = QueuedNotification {
             title: title.into(),
@@ -506,6 +529,7 @@ pub fn create_xsoverlay_channel(
         is_connected: is_connected.clone(),
         sound_only,
         gate: None,
+        received_at: None,
         trace: None,
         diagnostic_only: false,
         routing: None,
@@ -722,6 +746,34 @@ async fn xsoverlay_loop_with<S, F>(
 mod tests {
     use super::*;
 
+    pub(super) struct TestSound(std::path::PathBuf);
+    impl TestSound {
+        pub(super) fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("ditovr sound #1 % {}.ogg", uuid::Uuid::new_v4()));
+            let source = path.with_extension("mp3");
+            std::fs::write(
+                &source,
+                include_bytes!("../../tests/fixtures/audio/sine-1ch.mp3"),
+            )
+            .unwrap();
+            let cache = path.with_extension("cache");
+            let prepared = crate::audio::prepare_sound(source.to_str().unwrap(), &cache).unwrap();
+            std::fs::copy(prepared, &path).unwrap();
+            std::fs::remove_file(source).unwrap();
+            std::fs::remove_dir_all(cache).unwrap();
+            Self(path)
+        }
+        pub(super) fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+    impl Drop for TestSound {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn replacement_notifier_uses_new_sound_volume_and_timeout_with_retained_sender() {
         let (sender, mut rx) =
@@ -871,6 +923,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_notifications_switch_to_audio_only_without_visual_payloads() {
+        let sound_file = TestSound::new();
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -888,7 +941,7 @@ mod tests {
             create_xsoverlay_channel(Client::new(), Arc::new(AtomicBool::new(false)));
         let sender = sender.with_sound_only(mode.clone());
         connected.store(true, Ordering::SeqCst);
-        let path = r"C:\通知音\sound #1 %.ogg";
+        let path = sound_file.path();
         assert!(
             sender
                 .send_notification(
@@ -936,6 +989,22 @@ mod tests {
         }
         task.abort();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn the_delivery_window_starts_when_the_notification_was_received() {
+        let (sender, mut rx) =
+            create_diagnostic_channel(Client::new(), Arc::new(AtomicBool::new(false)));
+        let ago = |seconds| Instant::now() - Duration::from_secs(seconds);
+        let send = |sender: &XsOverlaySender| {
+            sender.try_send_notification("test", "test", None, "default", 0.5, 5.0)
+        };
+        assert!(!send(&sender.with_received_at(ago(15))));
+        assert!(rx.try_recv().is_err());
+        assert!(send(&sender.with_received_at(ago(10))));
+        assert!(rx.try_recv().unwrap().expires_in() <= Duration::from_secs(5));
+        assert!(send(&sender));
+        assert!(rx.try_recv().unwrap().expires_in() > Duration::from_secs(14));
     }
 
     #[tokio::test]
@@ -1003,6 +1072,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_audio_reaches_websocket_as_an_escaped_file_url() {
+        let sound_file = TestSound::new();
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1034,7 +1104,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let path = r"C:\通知音\My sound #1 100%.OGG";
+        let path = sound_file.path();
         assert!(
             sender
                 .send_notification("audio-test", "test", None, path, 0.65, 8.0)
@@ -1104,6 +1174,7 @@ mod tests {
 
     #[tokio::test]
     async fn debug_send_records_websocket_success_without_exposing_payloads() {
+        let sound_file = TestSound::new();
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1136,7 +1207,7 @@ mod tests {
         .unwrap();
         let mut notifier = crate::discord::notifier::DiscordRPCNotifier::new(
             crate::config::Config {
-                notification_sound: r"C:\test.ogg".into(),
+                notification_sound: sound_file.path().into(),
                 notification_volume: 0.5,
                 ..crate::config::Config::default()
             },
@@ -1232,6 +1303,7 @@ mod tests {
 
     #[tokio::test]
     async fn sound_only_toggle_hides_queued_payload_and_bounds_queue() {
+        let sound_file = TestSound::new();
         let sound_only = Arc::new(AtomicBool::new(false));
         let (sender, mut rx, connected) =
             create_xsoverlay_channel(Client::new(), sound_only.clone());
@@ -1242,7 +1314,7 @@ mod tests {
                     "Alice",
                     "Private Server / #private-channel\nsecret",
                     None,
-                    r"C:\sound.ogg",
+                    sound_file.path(),
                     0.8,
                     8.0
                 )
@@ -1269,13 +1341,13 @@ mod tests {
         for _ in 0..QUEUE_CAPACITY {
             assert!(
                 sender
-                    .send_notification("Alice", "secret", None, r"C:\sound.ogg", 0.8, 5.0)
+                    .send_notification("Alice", "secret", None, sound_file.path(), 0.8, 5.0)
                     .await
             );
         }
         assert!(
             !sender
-                .send_notification("Alice", "secret", None, r"C:\sound.ogg", 0.8, 5.0)
+                .send_notification("Alice", "secret", None, sound_file.path(), 0.8, 5.0)
                 .await
         );
         let queued = rx.recv().await.unwrap();
@@ -1285,7 +1357,7 @@ mod tests {
         connected.store(false, Ordering::SeqCst);
         assert!(
             !sender
-                .send_notification("Alice", "secret", None, r"C:\sound.ogg", 0.8, 5.0)
+                .send_notification("Alice", "secret", None, sound_file.path(), 0.8, 5.0)
                 .await
         );
     }

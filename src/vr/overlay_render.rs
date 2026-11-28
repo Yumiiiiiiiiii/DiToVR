@@ -1229,6 +1229,12 @@ fn dashboard_tab_layout(items: &[SettingId]) -> DashboardTabLayout {
     let mut cards = Vec::with_capacity(items.len());
     let mut y = DASH_CONTENT_Y;
     let mut index = 0;
+    // The overlay tab has six rows after adding the preview action.
+    let row_height = if items.contains(&SettingId::PreviewOverlay) {
+        76.0
+    } else {
+        DASH_ROW_H
+    };
 
     while index < items.len() {
         let label = items[index].section_label();
@@ -1246,16 +1252,16 @@ fn dashboard_tab_layout(items: &[SettingId]) -> DashboardTabLayout {
                 items[index],
                 HitRect {
                     x: DASH_PAD_X + col * (DASH_COL_W + DASH_COL_GAP),
-                    y: y + row * (DASH_ROW_H + DASH_ROW_GAP),
+                    y: y + row * (row_height + DASH_ROW_GAP),
                     width: DASH_COL_W,
-                    height: DASH_ROW_H,
+                    height: row_height,
                 },
             ));
             in_section += 1;
             index += 1;
         }
         let rows = in_section.div_ceil(2) as f32;
-        y += rows * DASH_ROW_H + (rows - 1.0).max(0.0) * DASH_ROW_GAP;
+        y += rows * row_height + (rows - 1.0).max(0.0) * DASH_ROW_GAP;
     }
 
     DashboardTabLayout { sections, cards }
@@ -2603,12 +2609,12 @@ mod tests {
     }
 
     #[test]
-    fn all_seventeen_cards_and_hit_regions_fit_within_dashboard_canvas_without_overlap() {
+    fn all_cards_and_hit_regions_fit_within_dashboard_canvas_without_overlap() {
         use crate::config::Config;
 
         let base_page = SettingsPage::from_config(&Config::default());
         let visible = base_page.visible_items();
-        assert_eq!(visible.len(), 24);
+        assert_eq!(visible.len(), 25);
         assert_eq!(
             format_setting_value(&base_page, SettingId::OverlayDistance),
             "1.00 m"

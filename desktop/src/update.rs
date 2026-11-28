@@ -173,6 +173,12 @@ impl UpdateGate {
         false
     }
 
+    /// Reserve before accepting a VR value or queuing a command. A committed
+    /// update rejects input; a pending update is cancelled by the reservation.
+    pub fn try_begin_vr_input(&self) -> bool {
+        !self.set_vr_editing(true)
+    }
+
     /// 編集中でなければ適用を予約する。
     pub fn try_reserve(&self) -> bool {
         let mut g = self.lock();
@@ -1046,6 +1052,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn vr_input_reserves_before_commit_and_is_rejected_after_commit() {
+        let gate = UpdateGate::default();
+        assert!(gate.try_reserve());
+        assert!(gate.request_commit());
+        assert!(gate.try_begin_vr_input());
+        assert!(!gate.publish_editing(false));
+        assert!(!gate.is_committed());
+        gate.set_vr_editing(false);
+        assert!(gate.try_reserve());
+        assert!(gate.request_commit());
+        assert!(gate.publish_editing(false));
+        assert!(!gate.try_begin_vr_input());
     }
 
     #[test]

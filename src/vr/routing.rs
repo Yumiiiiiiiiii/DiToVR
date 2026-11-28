@@ -469,7 +469,7 @@ impl OverlayService {
         sound_only: Arc<AtomicBool>,
         play_audio: fn(&str, f64) -> bool,
         store_managed: bool,
-        commands: mpsc::UnboundedSender<settings_page::SettingsCommand>,
+        commands: impl Into<settings_page::SettingsInputSender>,
         views: mpsc::UnboundedReceiver<settings_page::SettingsSnapshot>,
         waiting: Arc<Mutex<Option<std::time::Instant>>>,
     ) -> (XsOverlaySender, Self) {
@@ -1478,6 +1478,22 @@ fn apply_dashboard_snapshot(
     waiting: &mut Option<std::time::Instant>,
     snapshot: settings_page::SettingsSnapshot,
 ) {
+    if snapshot.command_response && snapshot.response_id != page.pending_request {
+        return;
+    }
+    if snapshot.revision < page.saved_revision() {
+        if snapshot.command_response {
+            *waiting = None;
+            *page = page.discard_unsaved();
+            page.pending_request = None;
+            *regions = overlay_render::dashboard_hit_regions(page);
+        }
+        return;
+    }
+    let pending = page.pending_request;
+    let pending_edits = page.pending_edits.clone();
+    let local = (!snapshot.command_response)
+        .then(|| page.pending_save_patch(&settings_page::SettingsPatch::default()));
     if snapshot.command_response {
         *waiting = None;
     }
@@ -1487,6 +1503,11 @@ fn apply_dashboard_snapshot(
         snapshot.recovery_status,
         snapshot.warning,
     );
+    if let Some(local) = local {
+        local.apply_to_values(&mut page.values);
+        page.pending_request = pending;
+        page.pending_edits = pending_edits;
+    }
     page.last_error = snapshot.error;
     *regions = overlay_render::dashboard_hit_regions(page);
 }
@@ -1497,7 +1518,7 @@ fn step_dashboard_with<D: DashboardSurface, C>(
     page: &mut settings_page::SettingsPage,
     input: &mut settings_page::DashboardInput,
     regions: &mut Vec<settings_page::HitRegion>,
-    commands: &mpsc::UnboundedSender<settings_page::SettingsCommand>,
+    commands: &impl settings_page::DashboardCommandSink,
     views: &mut mpsc::UnboundedReceiver<settings_page::SettingsSnapshot>,
     waiting: &mut Option<std::time::Instant>,
     last_rendered_page: &mut Option<settings_page::SettingsPage>,
@@ -1537,7 +1558,7 @@ fn step_dashboard_with_panel<D: DashboardSurface, C>(
     page: &mut settings_page::SettingsPage,
     input: &mut settings_page::DashboardInput,
     regions: &mut Vec<settings_page::HitRegion>,
-    commands: &mpsc::UnboundedSender<settings_page::SettingsCommand>,
+    commands: &impl settings_page::DashboardCommandSink,
     views: &mut mpsc::UnboundedReceiver<settings_page::SettingsSnapshot>,
     waiting: &mut Option<std::time::Instant>,
     last_rendered_page: &mut Option<settings_page::SettingsPage>,
@@ -1558,7 +1579,7 @@ fn step_dashboard_with_panel<D: DashboardSurface, C>(
 
     if waiting.is_some_and(|started| started.elapsed() >= DASHBOARD_COMMAND_TIMEOUT) {
         *waiting = None;
-        *page = page.discard_unsaved();
+        // Keep the pending ID and draft: a timeout does not cancel a save.
         *regions = overlay_render::dashboard_hit_regions(page);
         page.last_warning = None;
         page.last_error = Some("操作がタイムアウトしました。状態を確認してください。".into());
@@ -1619,7 +1640,7 @@ fn step_dashboard_with_panel<D: DashboardSurface, C>(
         }
         let previous_focus = page.focused();
         let previous_tab = page.active_tab();
-        let outcome = settings_page::apply_dashboard_event(input, page, regions, event);
+        let mut outcome = settings_page::apply_dashboard_event(input, page, regions, event);
         if previous_focus != outcome.page.focused() {
             let next_focus = outcome.page.focused();
             match &mut timing.pending_focus_change {
@@ -1634,18 +1655,25 @@ fn step_dashboard_with_panel<D: DashboardSurface, C>(
             }
             super::overlay_trace::log(|| format!("focus {previous_focus:?} -> {next_focus:?}"));
         }
+        if let Some(settings_page::SettingsCommand::SaveSettings(patch)) = &outcome.command {
+            outcome.page.pending_edits = outcome.page.pending_save_patch(patch);
+        }
+        let submitted = outcome
+            .command
+            .map(|command| commands.submit(&outcome.page, command));
+        if let Some(Err(error)) = &submitted {
+            page.last_error = Some(error.clone());
+            continue;
+        }
         *input = outcome.input;
         *page = outcome.page;
         if page.active_tab() != previous_tab {
             *regions = overlay_render::dashboard_hit_regions(page);
         }
-        if let Some(command) = outcome.command {
-            if commands.send(command).is_ok() {
-                *waiting = Some(std::time::Instant::now());
-                page.last_warning = Some("操作中…".into());
-            } else {
-                page.last_error = Some("操作を送信できませんでした。".into());
-            }
+        if let Some(Ok(id)) = submitted {
+            page.pending_request = id;
+            *waiting = Some(std::time::Instant::now());
+            page.last_warning = Some("操作中…".into());
         }
     }
 
@@ -1881,7 +1909,7 @@ struct DashboardState {
     page: settings_page::SettingsPage,
     input: settings_page::DashboardInput,
     regions: Vec<settings_page::HitRegion>,
-    commands: mpsc::UnboundedSender<settings_page::SettingsCommand>,
+    commands: settings_page::SettingsInputSender,
     views: mpsc::UnboundedReceiver<settings_page::SettingsSnapshot>,
     views_closed: bool,
     waiting: Arc<Mutex<Option<std::time::Instant>>>,
@@ -1893,7 +1921,7 @@ struct DashboardState {
 impl DashboardState {
     fn new(
         config: &Config,
-        commands: mpsc::UnboundedSender<settings_page::SettingsCommand>,
+        commands: impl Into<settings_page::SettingsInputSender>,
         views: mpsc::UnboundedReceiver<settings_page::SettingsSnapshot>,
         waiting: Arc<Mutex<Option<std::time::Instant>>>,
     ) -> Self {
@@ -1903,7 +1931,7 @@ impl DashboardState {
             page,
             input: settings_page::DashboardInput::default(),
             regions,
-            commands,
+            commands: commands.into(),
             views,
             views_closed: false,
             waiting,
@@ -2466,6 +2494,71 @@ async fn run_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_dashboard_responses_do_not_clear_newer_input_or_waiting() {
+        let mut page = settings_page::SettingsPage::from_config(&Config::default());
+        let base = page.values.clone();
+        page.values.overlay_x = 0.7;
+        page.pending_request = Some(2);
+        let mut waiting = Some(std::time::Instant::now());
+        let mut regions = overlay_render::dashboard_hit_regions(&page);
+        let snapshot = |response_id: Option<u64>, revision, x| {
+            let mut values = base.clone();
+            values.overlay_x = x;
+            settings_page::SettingsSnapshot {
+                values,
+                revision,
+                recovery_status: page.recovery_status,
+                warning: None,
+                error: None,
+                command_response: response_id.is_some(),
+                response_id,
+            }
+        };
+        let old = snapshot(Some(1), 1, 0.3);
+        let saved = snapshot(Some(2), 2, 0.7);
+        let desktop = snapshot(None, 3, 0.9);
+        apply_dashboard_snapshot(&mut page, &mut regions, &mut waiting, old);
+        assert_eq!(page.values.overlay_x, 0.7);
+        assert_eq!(page.pending_request, Some(2));
+        assert!(waiting.is_some());
+        // A newer desktop save can arrive before the matching VR response.
+        apply_dashboard_snapshot(&mut page, &mut regions, &mut waiting, desktop);
+        assert_eq!(page.pending_request, Some(2));
+        assert_eq!(page.values.overlay_x, 0.7);
+        apply_dashboard_snapshot(&mut page, &mut regions, &mut waiting, saved);
+        assert_eq!(page.values.overlay_x, 0.9);
+        assert_eq!(page.saved_revision(), 3);
+        assert!(waiting.is_none());
+        assert!(!page.is_dirty());
+    }
+
+    #[test]
+    fn desktop_snapshot_preserves_explicit_return_to_base_while_vr_save_is_pending() {
+        let mut page = settings_page::SettingsPage::from_config(&Config::default());
+        page.pending_request = Some(2);
+        page.pending_edits.overlay_x = Some(page.values.overlay_x);
+        let expected = page.values.overlay_x;
+        let mut values = page.values.clone();
+        values.overlay_x = 0.3;
+        let snapshot = settings_page::SettingsSnapshot {
+            values,
+            revision: 1,
+            recovery_status: page.recovery_status,
+            warning: None,
+            error: None,
+            command_response: false,
+            response_id: None,
+        };
+        let mut waiting = Some(std::time::Instant::now());
+        let mut regions = overlay_render::dashboard_hit_regions(&page);
+        apply_dashboard_snapshot(&mut page, &mut regions, &mut waiting, snapshot);
+        assert_eq!(page.values.overlay_x, expected);
+        assert_eq!(page.pending_edits.overlay_x, Some(expected));
+        assert_eq!(page.pending_request, Some(2));
+        assert!(waiting.is_some());
+    }
 
     #[test]
     fn dashboard_retry_is_bounded_and_leaves_notifications_independent() {
@@ -3440,6 +3533,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_route_sends_compatible_notification_and_audio_over_websocket() {
+        let sound_file = crate::vr::tests::TestSound::new();
         use futures_util::StreamExt;
         use serde_json::{json, Value};
         use tokio_tungstenite::{accept_async, client_async, tungstenite::Message};
@@ -3503,7 +3597,7 @@ mod tests {
             sound_only.store(true, Ordering::SeqCst);
             assert!(
                 sender
-                    .send_notification("private", "private", None, r"C:\test.ogg", 0.5, 5.0)
+                    .send_notification("private", "private", None, sound_file.path(), 0.5, 5.0)
                     .await
             );
             assert_eq!(
@@ -3511,7 +3605,7 @@ mod tests {
                 (
                     json!("PlayAudio"),
                     json!({
-                        "audioPath": "file:///C:/test.ogg", "volume": 0.5, "spatial": false
+                        "audioPath": reqwest::Url::from_file_path(sound_file.path()).unwrap().as_str(), "volume": 0.5, "spatial": false
                     })
                 )
             );
@@ -4495,6 +4589,7 @@ mod tests {
                 warning: None,
                 error: None,
                 command_response,
+                response_id: None,
             }
         };
         view_tx.send(snapshot(synced.clone(), false)).unwrap();
@@ -4742,10 +4837,10 @@ mod tests {
             "pending command blocks later events"
         );
         assert_ne!(page.values, *page.saved_values());
-        let saved_before_timeout = page.saved_values().clone();
+        let draft_before_timeout = page.values.clone();
         waiting = Some(std::time::Instant::now() - DASHBOARD_COMMAND_TIMEOUT);
         step!();
-        assert_eq!(page.values, saved_before_timeout);
+        assert_eq!(page.values, draft_before_timeout);
         assert!(waiting.is_none());
         assert!(page.last_error.as_deref().unwrap().contains("タイムアウト"));
         click!();
@@ -5052,6 +5147,7 @@ mod tests {
                 warning: None,
                 error: None,
                 command_response: true,
+                response_id: None,
             })
             .unwrap();
         time::advance(DASHBOARD_POLL_INTERVAL).await;

@@ -48,3 +48,6 @@ Thumbs.db
 /docs/gpui-history/
 /.agents/
 /.better-design/
+
+# Local agent work logs and test builds (not part of the product)
+.ai-collab/

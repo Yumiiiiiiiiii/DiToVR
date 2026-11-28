@@ -1397,9 +1397,19 @@ pub fn copy_setting(key: SettingKey, source: &Config, target: &mut Config) {
 /// Returns true when every difference between `previous` and `next` is an [`ApplyKind::Live`]
 /// schema setting (ignoring OAuth tokens refreshed in the background).
 pub fn only_live_changed(previous: &Config, next: &Config) -> bool {
+    only_changed(previous, next, |apply| apply == ApplyKind::Live)
+}
+
+/// Returns true when saving `next` over `previous` can keep the running notification receivers:
+/// every difference is applied live or only switches the overlay route.
+pub fn receivers_unchanged(previous: &Config, next: &Config) -> bool {
+    only_changed(previous, next, |apply| apply != ApplyKind::RestartReceivers)
+}
+
+fn only_changed(previous: &Config, next: &Config, allowed: impl Fn(ApplyKind) -> bool) -> bool {
     let mut expected = previous.clone();
     for key in SettingKey::ALL {
-        if spec(key).apply == ApplyKind::Live {
+        if allowed(spec(key).apply) {
             copy_setting(key, next, &mut expected);
         }
     }
@@ -1857,6 +1867,12 @@ mod tests {
                 only_live_changed(&base, &changed),
                 expected_live,
                 "only_live_changed mismatch for {key:?}"
+            );
+            let expected_kept = expected_live || key == SettingKey::OverlayMode;
+            assert_eq!(
+                receivers_unchanged(&base, &changed),
+                expected_kept,
+                "receivers_unchanged mismatch for {key:?}"
             );
         }
     }

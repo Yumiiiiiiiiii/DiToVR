@@ -158,9 +158,13 @@ pub struct Patch {
     pub edit_source: Option<EditSource>,
     #[serde(skip)]
     pub base_values: Option<SettingsValues>,
+    #[serde(skip)]
+    pub(crate) vr_request: Option<(Arc<AtomicBool>, u64)>,
 }
 
 struct Services {
+    vr_alive: Arc<AtomicBool>,
+    draft_sync: Arc<std::sync::Mutex<SharedDraftState>>,
     #[cfg(test)]
     fake_overlay_instance: Arc<()>,
     #[cfg(test)]
@@ -209,6 +213,16 @@ impl Services {
     }
 
     async fn stop(mut self) -> bool {
+        self.vr_alive.store(false, Ordering::SeqCst);
+        {
+            let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+            sync.vr_generation += 1;
+            sync.vr_unsaved = None;
+            sync.vr_inflight = None;
+            if let Some(gate) = &sync.update_gate {
+                gate.set_vr_editing(false);
+            }
+        }
         let recovery = self.recovery.take().map(|recovery| {
             let RecoveryService { policy, task, .. } = recovery;
             // Closing the policy channel also invalidates queued launches.
@@ -230,6 +244,15 @@ impl Services {
             let _ = task.await;
         }
         overlay_stopped
+    }
+
+    /// Waits for recovery to end, so no queued XSOverlay launch outlives its route.
+    async fn stop_recovery(&mut self) {
+        if let Some(RecoveryService { policy, task, .. }) = self.recovery.take() {
+            drop(policy);
+            task.abort();
+            let _ = task.await;
+        }
     }
 
     fn detach_recovery_into_tasks(&mut self) {
@@ -317,10 +340,19 @@ struct RecoveryService {
 }
 #[derive(Default)]
 struct SharedDraftState {
+    desktop_generation: u64,
+    vr_generation: u64,
+    vr_inflight: Option<u64>,
     desktop_unsaved: Option<SettingsPatch>,
     vr_unsaved: Option<SettingsPatch>,
     update_gate: Option<Arc<crate::update::UpdateGate>>,
 }
+
+#[cfg(test)]
+type SaveBarrier = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 struct Inner {
     cfg: Config,
@@ -387,10 +419,13 @@ fn saved_reply_with_conflict(
         },
     }
 }
+#[cfg(test)]
+type SoundProbe = Box<dyn FnOnce() -> Result<(), &'static str> + Send>;
 #[derive(Clone)]
 pub struct Runtime {
     // Dropping the services signals the native worker before the executor joins it.
     inner: Arc<Mutex<Inner>>,
+    dispatch_lock: Arc<Mutex<()>>,
     draft_sync: Arc<std::sync::Mutex<SharedDraftState>>,
     vr_command_wait: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     executor: Arc<tokio::runtime::Runtime>,
@@ -402,6 +437,10 @@ pub struct Runtime {
     offline_receive: bool,
     #[cfg(test)]
     fail_save: Arc<AtomicBool>,
+    #[cfg(test)]
+    save_barrier: Arc<std::sync::Mutex<Option<SaveBarrier>>>,
+    #[cfg(test)]
+    sound_probe: Arc<std::sync::Mutex<Option<SoundProbe>>>,
     discord: Arc<AtomicU8>,
     sound_only: Arc<AtomicBool>,
     notification_timeout: Arc<AtomicU64>,
@@ -591,6 +630,10 @@ impl Runtime {
             offline_receive: false,
             #[cfg(test)]
             fail_save: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            save_barrier: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            sound_probe: Arc::new(std::sync::Mutex::new(None)),
             discord: Arc::new(AtomicU8::new(if preview { 2 } else { 0 })),
             sound_only: Arc::new(AtomicBool::new(cfg.notification_sound_only)),
             notification_timeout: Arc::new(AtomicU64::new(cfg.notification_timeout.to_bits())),
@@ -598,6 +641,7 @@ impl Runtime {
             whitelist: Arc::new(AtomicU8::new(0)),
             diagnostics: Diagnostics::default(),
             exit: Arc::new(AtomicBool::new(false)),
+            dispatch_lock: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(Inner {
                 cfg,
                 revision: 0,
@@ -618,7 +662,7 @@ impl Runtime {
     /// 既存の UpdateGate を接続し、VR 側の未保存編集状態を自動更新ゲートへ反映する。
     pub fn attach_update_gate(&self, gate: Arc<crate::update::UpdateGate>) {
         let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
-        let vr_editing = sync.vr_unsaved.is_some();
+        let vr_editing = sync.vr_unsaved.is_some() || sync.vr_inflight.is_some();
         gate.set_vr_editing(vr_editing);
         sync.update_gate = Some(gate);
     }
@@ -626,7 +670,57 @@ impl Runtime {
     /// デスクトップ側の未保存編集差分を共有する（UI スレッドから非ブロッキングで呼べる）。
     pub fn publish_desktop_draft(&self, unsaved: Option<SettingsPatch>) {
         let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+        sync.desktop_generation += 1;
         sync.desktop_unsaved = unsaved.filter(|patch| !patch.is_empty());
+    }
+
+    fn vr_input_sender(
+        &self,
+        sender: mpsc::UnboundedSender<SettingsCommand>,
+        alive: Arc<AtomicBool>,
+    ) -> vr::settings_page::SettingsInputSender {
+        let drafts = self.draft_sync.clone();
+        vr::settings_page::SettingsInputSender::new(move |page, command| {
+            let mut sync = drafts.lock().unwrap_or_else(|e| e.into_inner());
+            if !alive.load(Ordering::SeqCst) || sender.is_closed() {
+                return Err("VR設定サービスは停止しています。".into());
+            }
+            if sync
+                .update_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.try_begin_vr_input())
+            {
+                return Err("更新を適用中です。".into());
+            }
+            sync.vr_generation += 1;
+            let id = sync.vr_generation;
+            sync.vr_inflight = Some(id);
+            let command = match command {
+                SettingsCommand::SaveSettings(patch) => {
+                    let patch = page.pending_save_patch(&patch);
+                    sync.vr_unsaved = Some(patch.clone());
+                    SettingsCommand::SaveSettings(patch)
+                }
+                command => command,
+            };
+            let request = vr::settings_page::SettingsRequest {
+                id,
+                base: page.saved_values().clone(),
+                pending_save: page.pending_save_patch(&SettingsPatch::default()),
+                command,
+            };
+            if sender
+                .send(SettingsCommand::Request(Box::new(request)))
+                .is_err()
+            {
+                sync.vr_inflight = None;
+                if let Some(gate) = &sync.update_gate {
+                    gate.set_vr_editing(sync.vr_unsaved.is_some());
+                }
+                return Err("操作を送信できませんでした。".into());
+            }
+            Ok(Some(id))
+        })
     }
 
     fn other_unsaved_draft(&self, source: EditSource) -> Option<SettingsPatch> {
@@ -637,19 +731,36 @@ impl Runtime {
         }
     }
 
-    fn clear_unsaved_draft(&self, source: EditSource) {
+    fn clear_unsaved_draft(&self, source: EditSource, generation: u64) {
         let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
         match source {
-            EditSource::Desktop => {
+            EditSource::Desktop if sync.desktop_generation == generation => {
                 sync.desktop_unsaved = None;
             }
-            EditSource::Vr => {
+            EditSource::Vr if sync.vr_generation == generation => {
                 sync.vr_unsaved = None;
                 if let Some(gate) = &sync.update_gate {
-                    gate.set_vr_editing(false);
+                    gate.set_vr_editing(sync.vr_inflight.is_some());
                 }
             }
+            _ => {}
         }
+    }
+
+    // Serialize the last generation check and synchronous side effect with
+    // input publication. Never hold this lock across an await.
+    fn with_current_vr_request<T>(
+        &self,
+        request: &Option<(Arc<AtomicBool>, u64)>,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((alive, id)) = request
+            && (!alive.load(Ordering::SeqCst) || sync.vr_generation != *id)
+        {
+            return Err("古いVR操作を破棄しました。".into());
+        }
+        Ok(operation())
     }
     #[cfg(test)]
     pub fn preview_for_test() -> Self {
@@ -788,6 +899,7 @@ impl Runtime {
     /// 無い）、画面のメッセージは変えない。Call from a worker, never the GUI thread.
     pub fn pause_for_update(&self) -> UpdatePause {
         self.executor.block_on(async {
+            let _dispatch = self.dispatch_lock.lock().await;
             let mut inner = self.inner.lock().await;
             let (was_running, overlay_stopped) = match inner.services.take() {
                 Some(services) => (true, services.stop().await),
@@ -802,7 +914,9 @@ impl Runtime {
     }
     pub fn start_shutdown(&self) -> tokio::task::JoinHandle<()> {
         let inner = self.inner.clone();
+        let dispatch_lock = self.dispatch_lock.clone();
         self.executor.spawn(async move {
+            let _dispatch = dispatch_lock.lock().await;
             let mut inner = inner.lock().await;
             inner.shutting_down = true;
             if let Some(services) = inner.services.take() {
@@ -813,6 +927,7 @@ impl Runtime {
     /// 更新を中止したとき、止めていた受信を再開する。失敗した理由は呼び出し側が受け取る。
     pub fn resume_for_update(&self) -> Result<(), String> {
         self.executor.block_on(async {
+            let _dispatch = self.dispatch_lock.lock().await;
             let mut inner = self.inner.lock().await;
             if inner.blocked {
                 return Err("設定ファイルを確認してください。".to_string());
@@ -822,11 +937,18 @@ impl Runtime {
     }
     /// Call from a worker, never the GUI thread. Commands serialize against OAuth/settings changes.
     pub fn execute(&self, action: &str, patch: Patch) -> Result<View, String> {
+        let request = patch.vr_request.clone();
         let result = self.executor.block_on(self.dispatch(action, patch));
         // 結果文言の反映と、返す View の作成を同じロックで行う。並行する別の操作が文言を上書きしても、
         // この呼び出しの呼び出し元には、自分の操作の文言と警告が返る。
         self.executor.block_on(async {
             let mut inner = self.inner.lock().await;
+            if let Some((alive, id)) = &request {
+                let sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+                if !alive.load(Ordering::SeqCst) || sync.vr_generation != *id {
+                    return Err("古いVR操作を破棄しました。".into());
+                }
+            }
             let result = match result {
                 Ok(reply) => {
                     inner.message = reply.message;
@@ -850,7 +972,26 @@ impl Runtime {
         })
     }
     async fn dispatch(&self, action: &str, patch: Patch) -> Result<Reply, String> {
+        let _dispatch = self.dispatch_lock.lock().await;
         let mut inner = self.inner.lock().await;
+        let request = patch.vr_request.clone();
+        if let Some((alive, generation)) = &patch.vr_request {
+            let sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+            if !alive.load(Ordering::SeqCst) || sync.vr_generation != *generation {
+                return Err("古いVR操作を破棄しました。".into());
+            }
+        }
+        let source = patch.edit_source.unwrap_or(EditSource::Desktop);
+        let saved_generation = {
+            let sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+            match source {
+                EditSource::Desktop => sync.desktop_generation,
+                EditSource::Vr => patch
+                    .vr_request
+                    .as_ref()
+                    .map_or(sync.vr_generation, |(_, id)| *id),
+            }
+        };
         if inner.blocked {
             return Err("設定ファイルを確認してください。復号失敗時の上書きは行いません。".into());
         }
@@ -866,7 +1007,7 @@ impl Runtime {
                 let current_saved = SettingsValues::from_config(&c);
                 let incoming_shared = shared_patch_from_runtime_patch(&patch);
                 let other_unsaved = self.other_unsaved_draft(source);
-                let conflict_report = if let Some(base) = patch.base_values.as_ref() {
+                let mut conflict_report = if let Some(base) = patch.base_values.as_ref() {
                     resolve_save_conflicts(
                         source,
                         base,
@@ -883,6 +1024,11 @@ impl Runtime {
                         other_unsaved.as_ref(),
                     )
                 };
+                // Reserved VR requests carry only explicitly edited fields, including
+                // a return to the base value while an older save is still in flight.
+                if patch.vr_request.is_some() {
+                    conflict_report.effective_patch = incoming_shared;
+                }
                 let mut effective_patch = patch;
                 apply_effective_shared_patch(
                     &mut effective_patch,
@@ -897,17 +1043,52 @@ impl Runtime {
                 } else {
                     c.validate().map_err(String::from)?;
                 }
+                let revision = inner.revision;
+                drop(inner);
+                let sound = c.notification_sound.clone();
+                #[cfg(test)]
+                let probe = self.sound_probe.lock().unwrap().take();
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(probe) = probe {
+                        probe()?;
+                    }
+                    audio::validate_local_sound_file(&sound)
+                })
+                .await
+                .map_err(|_| "通知音の検証処理に失敗しました。")?
+                .map_err(String::from)?;
                 let config_directory = self.config_directory()?;
+                #[cfg(test)]
+                {
+                    let barrier = self.save_barrier.lock().unwrap().take();
+                    if let Some((ready, resume)) = barrier {
+                        let _ = ready.send(());
+                        let _ = resume.await;
+                    }
+                }
+                let mut inner = self.inner.lock().await;
+                if inner.revision != revision {
+                    return Err("設定が変更されました。もう一度保存してください。".into());
+                }
+                self.with_current_vr_request(&request, || ())?;
                 let running = inner.services.is_some();
-                let live_recovery_save = running && only_live_changed(&inner.cfg, &c);
-                let retain_overlay = running;
-                if !live_recovery_save {
+                // New receivers mean a new Discord session, which Discord delays after repeated
+                // connections. Switching only the overlay route keeps the current one.
+                let keep_receivers = running && receivers_unchanged(&inner.cfg, &c);
+                if !keep_receivers {
+                    drop(inner);
                     let sound = c.notification_sound.clone();
                     let directory = config_directory.join("sound-cache");
                     tokio::task::spawn_blocking(move || audio::prepare_sound(&sound, &directory))
                         .await
                         .map_err(|_| "音声の検証処理に失敗しました。")?
                         .map_err(String::from)?;
+                    inner = self.inner.lock().await;
+                    if inner.revision != revision {
+                        return Err("設定が変更されました。もう一度保存してください。".into());
+                    }
+                    self.with_current_vr_request(&request, || ())?;
                     // Await old OAuth tasks before replacing credentials while keeping OverlayService alive.
                     if let Some(s) = &mut inner.services {
                         if matches!(c.overlay_mode, OverlayMode::Native | OverlayMode::Disabled) {
@@ -919,18 +1100,38 @@ impl Runtime {
                 }
                 if !self.preview {
                     if std::fs::create_dir_all(config_directory).is_err() {
-                        if !live_recovery_save && let Some(s) = inner.services.take() {
+                        if !keep_receivers && let Some(s) = inner.services.take() {
                             s.stop().await;
                         }
                         return Err("設定フォルダーを作成できません。".into());
                     }
-                    #[cfg(test)]
-                    let save_failed = self.fail_save.load(Ordering::SeqCst)
-                        || config::save_setup_at(&self.path, &c).is_err();
-                    #[cfg(not(test))]
-                    let save_failed = config::save_setup_at(&self.path, &c).is_err();
+                    let saved = self.with_current_vr_request(&request, || {
+                        #[cfg(test)]
+                        if self.fail_save.load(Ordering::SeqCst) {
+                            return true;
+                        }
+                        config::save_setup_at(&self.path, &c)
+                            .inspect_err(|error| {
+                                // Not the error text: it may describe settings.
+                                eprintln!(
+                                    "config save failed: kind={:?} os_error={:?}",
+                                    error.kind(),
+                                    error.raw_os_error()
+                                );
+                            })
+                            .is_err()
+                    });
+                    let save_failed = match saved {
+                        Ok(failed) => failed,
+                        Err(error) => {
+                            if running && !keep_receivers {
+                                self.restart_receivers(&mut inner).await?;
+                            }
+                            return Err(error);
+                        }
+                    };
                     if save_failed {
-                        if !live_recovery_save {
+                        if !keep_receivers {
                             if let Some(s) = inner.services.take() {
                                 s.stop().await;
                             }
@@ -941,7 +1142,7 @@ impl Runtime {
                         }
                         return Err("設定を保存できません。".into());
                     }
-                    if !live_recovery_save {
+                    if !keep_receivers {
                         c = match config::setup_defaults(&self.path) {
                             Ok(config) => config,
                             Err(_) => {
@@ -957,11 +1158,11 @@ impl Runtime {
                 self.notification_timeout
                     .store(inner.cfg.notification_timeout.to_bits(), Ordering::Relaxed);
                 inner.revision = inner.revision.wrapping_add(1);
-                self.clear_unsaved_draft(source);
+                self.clear_unsaved_draft(source, saved_generation);
                 if !inner.cfg.xsoverlay_recovery {
                     inner.recovery_paused = false;
                 }
-                if !live_recovery_save {
+                if !keep_receivers {
                     self.control.configure(&inner.cfg);
                     self.sound_only
                         .store(inner.cfg.notification_sound_only, Ordering::SeqCst);
@@ -972,7 +1173,7 @@ impl Runtime {
                     "設定を保存しました。"
                 };
                 // 保存はここまでで完了している。再接続の失敗で保存まで失敗扱いにしない。
-                let reconnect = if live_recovery_save || retain_overlay {
+                let reconnect = if running {
                     let policy = recovery_policy(&inner.cfg);
                     let paused = inner.recovery_paused;
                     let mode = inner.cfg.overlay_mode;
@@ -980,13 +1181,16 @@ impl Runtime {
                     if let Some(services) = &mut inner.services {
                         services.overlay_mode = mode;
                         if !self.debug {
+                            if matches!(mode, OverlayMode::Native | OverlayMode::Disabled) {
+                                services.stop_recovery().await;
+                            }
                             services.configure_recovery(policy, paused, mode);
                             if let Some(overlay) = &services.overlay {
                                 overlay.configure(&live_config);
                             }
                         }
                     }
-                    if retain_overlay && !live_recovery_save {
+                    if !keep_receivers {
                         self.restart_receivers(&mut inner).await
                     } else {
                         Ok(())
@@ -1060,14 +1264,15 @@ impl Runtime {
                 }
             }
             "preview_overlay" => {
-                if inner.cfg.notification_sound_only
-                    || !matches!(
-                        inner.cfg.overlay_mode,
-                        OverlayMode::Auto | OverlayMode::Native
-                    )
-                {
-                    return Ok(
-                        "オーバーレイのプレビューは無効設定のため実行しませんでした。".into(),
+                if inner.cfg.notification_sound_only {
+                    return Err("通知音のみの設定では配置プレビューを表示できません。".into());
+                }
+                if !matches!(
+                    inner.cfg.overlay_mode,
+                    OverlayMode::Auto | OverlayMode::Native
+                ) {
+                    return Err(
+                        "配置プレビューには通知の表示方式を自動または独自にしてください。".into(),
                     );
                 }
                 overlay_placement(&inner.cfg, Some(0), Some(0)).map_err(String::from)?;
@@ -1224,6 +1429,7 @@ impl Runtime {
         let mut overlay_tasks = Vec::new();
         #[cfg(test)]
         let mut fake_queue = None;
+        let vr_alive = Arc::new(AtomicBool::new(true));
         let (sender, overlay, vr_views) = if self.debug || offline_receive {
             let (sender, rx) = vr::create_diagnostic_channel(http.clone(), self.sound_only.clone());
             if !offline_receive {
@@ -1245,7 +1451,7 @@ impl Runtime {
                 self.sound_only.clone(),
                 crate::audio::play_notification,
                 store_managed,
-                cmd_tx,
+                self.vr_input_sender(cmd_tx, vr_alive.clone()),
                 view_rx,
                 self.vr_command_wait.clone(),
             );
@@ -1258,11 +1464,14 @@ impl Runtime {
                 initial_page,
                 cmd_rx,
                 view_tx.clone(),
+                vr_alive.clone(),
             ));
             (sender, Some(overlay), Some(view_tx))
         };
         let tasks = self.start_receivers(&c, &sender, http, offline_receive);
         let mut services = Services {
+            vr_alive,
+            draft_sync: self.draft_sync.clone(),
             #[cfg(test)]
             fake_overlay_instance: Arc::new(()),
             #[cfg(test)]
@@ -1370,55 +1579,87 @@ async fn run_vr_settings_commands(
     mut page: SettingsPage,
     mut cmd_rx: mpsc::UnboundedReceiver<SettingsCommand>,
     view_tx: mpsc::UnboundedSender<SettingsSnapshot>,
+    alive: Arc<AtomicBool>,
 ) {
     while let Some(command) = cmd_rx.recv().await {
-        let mut candidate_page = page.clone();
-        if let SettingsCommand::SaveSettings(patch) = &command {
-            patch.apply_to_values(&mut candidate_page.values);
+        if !alive.load(Ordering::SeqCst) {
+            break;
         }
-        let runtime_worker = runtime.clone();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        // Runtime::execute calls executor.block_on internally; run on a plain OS thread
-        // so it never panics inside a Tokio worker thread.
-        let spawned = std::thread::Builder::new()
-            .name("vr-settings-cmd".into())
-            .spawn(move || {
-                let result = dispatch_page_command(&runtime_worker, &candidate_page, command);
-                if result.is_err() {
-                    runtime_worker.publish_vr_draft(None);
-                }
-                let error = result.as_ref().err().cloned();
-                let view = result.unwrap_or_else(|_| runtime_worker.view());
-                let current_tx = runtime_worker.executor.block_on(async {
-                    runtime_worker
-                        .inner
-                        .lock()
-                        .await
-                        .services
-                        .as_ref()
-                        .and_then(|s| s.vr_views.clone())
-                });
-                let _ = done_tx.send((view, error, current_tx));
-            });
-        if spawned.is_err() {
-            continue;
-        }
-        let Ok((view, error, current_tx)) = done_rx.await else {
-            continue;
+        let request_id = if let SettingsCommand::Request(request) = &command {
+            Some(request.id)
+        } else {
+            None
         };
-        let snapshot = vr_settings_snapshot(&view, error, true);
+        let runtime_worker = runtime.clone();
+        let candidate_page = page.clone();
+        let worker_alive = alive.clone();
+        let result = tokio::task::spawn_blocking(move || match command {
+            SettingsCommand::Request(request) => {
+                // After a timeout an action may supersede a queued auto-save.
+                // Persist its accumulated edits before performing the action.
+                if !matches!(request.command, SettingsCommand::SaveSettings(_))
+                    && !request.pending_save.is_empty()
+                {
+                    let mut patch = Patch::from(request.pending_save);
+                    patch.edit_source = Some(EditSource::Vr);
+                    patch.base_values = Some(request.base.clone());
+                    patch.vr_request = Some((worker_alive.clone(), request.id));
+                    runtime_worker.execute("save", patch)?;
+                }
+                let (action, mut patch) = match request.command {
+                    SettingsCommand::SaveSettings(patch) => ("save", Patch::from(patch)),
+                    SettingsCommand::PauseRecovery => ("pause_recovery", Patch::default()),
+                    SettingsCommand::ResumeRecovery => ("resume_recovery", Patch::default()),
+                    SettingsCommand::RestartXsOverlay => ("restart_xsoverlay", Patch::default()),
+                    SettingsCommand::TestNotification => ("test", Patch::default()),
+                    SettingsCommand::PreviewOverlay => ("preview_overlay", Patch::default()),
+                    SettingsCommand::Request(_) => return Err("不正なVR操作です。".into()),
+                };
+                patch.edit_source = Some(EditSource::Vr);
+                patch.base_values = Some(request.base);
+                patch.vr_request = Some((worker_alive, request.id));
+                runtime_worker.execute(action, patch)
+            }
+            command => dispatch_page_command(&runtime_worker, &candidate_page, command),
+        })
+        .await
+        .unwrap_or_else(|_| Err("VR操作処理に失敗しました。".into()));
+        if !alive.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(id) = request_id {
+            let sync = runtime.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+            if sync.vr_generation != id {
+                continue;
+            }
+        }
+        let error = result.as_ref().err().cloned();
+        let view = match result {
+            Ok(view) => view,
+            Err(_) => {
+                let inner = runtime.inner.lock().await;
+                runtime.view_of(&inner)
+            }
+        };
+        let mut snapshot = vr_settings_snapshot(&view, error, true);
+        snapshot.response_id = request_id;
         page = page.with_saved_snapshot(
             snapshot.revision,
             snapshot.values.clone(),
             snapshot.recovery_status,
             snapshot.warning.clone(),
         );
-        let _ = view_tx.send(snapshot.clone());
-        if let Some(tx) = current_tx
-            && !tx.same_channel(&view_tx)
-        {
-            let _ = tx.send(snapshot);
+        if let Some(id) = request_id {
+            let mut sync = runtime.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
+            if sync.vr_generation == id {
+                sync.vr_inflight = None;
+                sync.vr_unsaved = None;
+                if let Some(gate) = &sync.update_gate {
+                    gate.set_vr_editing(false);
+                }
+            }
         }
+        let _ = view_tx.send(snapshot);
     }
 }
 
@@ -1434,6 +1675,7 @@ fn vr_settings_snapshot(
         warning: view.conflict_warning.clone(),
         error,
         command_response,
+        response_id: None,
     }
 }
 
@@ -1474,8 +1716,13 @@ fn only_recovery_changed(previous: &Config, next: &Config) -> bool {
     ditovr_core::config::schema::only_recovery_changed(previous, next)
 }
 
+#[cfg(test)]
 fn only_live_changed(previous: &Config, next: &Config) -> bool {
     ditovr_core::config::schema::only_live_changed(previous, next)
+}
+
+fn receivers_unchanged(previous: &Config, next: &Config) -> bool {
+    ditovr_core::config::schema::receivers_unchanged(previous, next)
 }
 
 fn apply_patch(c: &mut Config, p: Patch) {
@@ -1684,6 +1931,9 @@ impl SettingsHost for Runtime {
 
     fn execute_command(&self, command: SettingsCommand) -> Result<Self::View, String> {
         match command {
+            SettingsCommand::Request(_) => {
+                Err("VR操作は予約済みワーカーから実行してください。".into())
+            }
             SettingsCommand::SaveSettings(patch) => self.execute("save", patch.into()),
             SettingsCommand::PauseRecovery => self.execute("pause_recovery", Patch::default()),
             SettingsCommand::ResumeRecovery => self.execute("resume_recovery", Patch::default()),
@@ -1711,10 +1961,15 @@ impl SettingsHost for Runtime {
         let mut sync = self.draft_sync.lock().unwrap_or_else(|e| e.into_inner());
         let next = unsaved.filter(|patch| !patch.is_empty());
         let editing = next.is_some();
-        sync.vr_unsaved = next;
-        if let Some(gate) = &sync.update_gate {
-            gate.set_vr_editing(editing);
+        if sync
+            .update_gate
+            .as_ref()
+            .is_some_and(|gate| gate.set_vr_editing(editing))
+        {
+            return;
         }
+        sync.vr_generation += 1;
+        sync.vr_unsaved = next;
     }
 }
 
@@ -1761,6 +2016,269 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_drive_probe_rejects_save_without_holding_state_lock() {
+        let path = std::env::temp_dir().join(format!(
+            "ditovr-drive-{}.json",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let runtime = Runtime::at(path.clone(), true, None).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *runtime.sound_probe.lock().unwrap() = Some(Box::new(move || {
+            audio::probe_local_drive(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                3
+            })
+            .map(|_| ())
+        }));
+        let worker = runtime.clone();
+        let save = std::thread::spawn(move || worker.execute("save", Patch::default()));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        runtime.executor.block_on(async {
+            let state = tokio::time::timeout(Duration::from_millis(100), runtime.inner.lock())
+                .await
+                .expect("drive probe must not hold inner");
+            assert_eq!(state.revision, 0);
+        });
+        let result = save.join().unwrap();
+        release_tx.send(()).unwrap();
+        assert!(result.is_err());
+        assert!(!path.exists());
+        runtime.executor.block_on(async {
+            assert_eq!(runtime.inner.lock().await.revision, 0);
+        });
+    }
+
+    #[test]
+    fn service_vr_saves_keep_input_base_and_reject_superseded_sessions() {
+        use ditovr_core::vr::settings_page::{
+            DashboardCommandSink, SettingId, set_numeric_setting,
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "ditovr-generations-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.json");
+        let cfg = Config {
+            client_id: "123".into(),
+            client_secret: "test-only".into(),
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &cfg).unwrap();
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.cfg = cfg;
+        });
+        runtime.offline_receive = true;
+        runtime.execute("connect", Patch::default()).unwrap();
+        let gate = Arc::new(crate::update::UpdateGate::default());
+        runtime.attach_update_gate(gate.clone());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (views, mut responses) = mpsc::unbounded_channel();
+        let alive = runtime.executor.block_on(async {
+            let mut inner = runtime.inner.lock().await;
+            let services = inner.services.as_mut().unwrap();
+            services.vr_views = Some(views.clone());
+            services.vr_alive.clone()
+        });
+        let sender = runtime.vr_input_sender(tx, alive.clone());
+        let view = runtime.view();
+        let desktop_base = SettingsValues::from(&view);
+        let page = SettingsPage::new(desktop_base.clone(), view.recovery_status);
+        let a = set_numeric_setting(&page, SettingId::OverlayX, 0.3).unwrap();
+        assert!(gate.try_reserve());
+        let first_id = sender.submit(&a.page, a.command.unwrap()).unwrap().unwrap();
+        assert!(
+            !gate.try_reserve(),
+            "input reservation precedes worker execution"
+        );
+        let task = runtime.executor.spawn(run_vr_settings_commands(
+            runtime.clone(),
+            page.clone(),
+            rx,
+            views.clone(),
+            alive.clone(),
+        ));
+        let receive_response = |responses: &mut mpsc::UnboundedReceiver<SettingsSnapshot>| {
+            runtime.executor.block_on(async {
+                loop {
+                    let snapshot = tokio::time::timeout(Duration::from_secs(5), responses.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if snapshot.command_response {
+                        break snapshot;
+                    }
+                }
+            })
+        };
+        assert_eq!(receive_response(&mut responses).response_id, Some(first_id));
+        let after_vr = runtime
+            .execute(
+                "save",
+                Patch {
+                    overlay_x: Some(0.6),
+                    base_values: Some(desktop_base.clone()),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(after_vr.overlay_x, 0.6);
+        assert_eq!(config::setup_defaults(&path).unwrap().overlay_x, 0.6);
+        // Return to the original value before the page has seen A's response.
+        // This is an explicit edit even though it equals the old base.
+        let back = set_numeric_setting(&a.page, SettingId::OverlayX, 0.0).unwrap();
+        sender.submit(&back.page, back.command.unwrap()).unwrap();
+        assert_eq!(receive_response(&mut responses).values.overlay_x, 0.0);
+        // A desktop editor opened before VR saved. Its explicit x edit must win;
+        // its untouched y must preserve the saved configuration.
+        let desktop = runtime
+            .execute(
+                "save",
+                Patch {
+                    overlay_x: Some(0.6),
+                    overlay_y: Some(desktop_base.overlay_y),
+                    base_values: Some(desktop_base),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(desktop.overlay_x, 0.6);
+        assert!(runtime.draft_sync.lock().unwrap().vr_unsaved.is_none());
+
+        // Suspend A inside dispatch, after asynchronous validation has begun.
+        // B is accepted while A waits outside the state lock. A must not reach disk,
+        // publish a response, or clear B's draft after it resumes.
+        let before = std::fs::read(&path).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *runtime.save_barrier.lock().unwrap() = Some((ready_tx, resume_rx));
+        let delayed = set_numeric_setting(&page, SettingId::OverlayX, 0.35).unwrap();
+        sender
+            .submit(&delayed.page, delayed.command.unwrap())
+            .unwrap();
+        runtime.executor.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), ready_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        runtime.executor.block_on(async {
+            let guard = tokio::time::timeout(Duration::from_millis(100), runtime.inner.lock())
+                .await
+                .expect("audio validation wait must not hold inner");
+            drop(guard);
+        });
+        let newer = set_numeric_setting(&delayed.page, SettingId::OverlayY, 0.45).unwrap();
+        let newest_id = sender
+            .submit(&newer.page, newer.command.unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        resume_tx.send(()).unwrap();
+        let saved = receive_response(&mut responses);
+        assert_eq!(saved.response_id, Some(newest_id));
+        assert_eq!(saved.values.overlay_x, 0.35);
+        assert_eq!(saved.values.overlay_y, 0.45);
+        assert_eq!(saved.revision, desktop.settings_revision + 1);
+
+        // Hold the actor at its queue boundary: B supersedes delayed A, and an
+        // older completion cannot clear B's reservation.
+        drop(sender);
+        runtime.executor.block_on(task).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sender = runtime.vr_input_sender(tx, alive.clone());
+        let current = runtime.view();
+        let page = page.with_saved_snapshot(
+            current.settings_revision,
+            SettingsValues::from(&current),
+            current.recovery_status,
+            None,
+        );
+        let a = set_numeric_setting(&page, SettingId::OverlayX, 0.4).unwrap();
+        let old_id = sender.submit(&a.page, a.command.unwrap()).unwrap().unwrap();
+        let b = set_numeric_setting(&a.page, SettingId::OverlayY, 0.7).unwrap();
+        let new_id = sender.submit(&b.page, b.command.unwrap()).unwrap().unwrap();
+        runtime.clear_unsaved_draft(EditSource::Vr, old_id);
+        assert!(runtime.draft_sync.lock().unwrap().vr_unsaved.is_some());
+        let task = runtime.executor.spawn(run_vr_settings_commands(
+            runtime.clone(),
+            page.clone(),
+            rx,
+            views.clone(),
+            alive.clone(),
+        ));
+        let saved = receive_response(&mut responses);
+        assert_eq!(saved.response_id, Some(new_id));
+        assert_eq!(saved.values.overlay_x, 0.4);
+        assert_eq!(saved.values.overlay_y, 0.7);
+        drop(sender);
+        runtime.executor.block_on(task).unwrap();
+
+        // An action accepted after a timeout must retain the pending save too.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sender = runtime.vr_input_sender(tx, alive.clone());
+        let pending = set_numeric_setting(&page, SettingId::OverlayX, 0.25).unwrap();
+        sender
+            .submit(&pending.page, pending.command.unwrap())
+            .unwrap();
+        let action_id = sender
+            .submit(&pending.page, SettingsCommand::PauseRecovery)
+            .unwrap()
+            .unwrap();
+        let task = runtime.executor.spawn(run_vr_settings_commands(
+            runtime.clone(),
+            page.clone(),
+            rx,
+            views.clone(),
+            alive.clone(),
+        ));
+        let action = receive_response(&mut responses);
+        assert_eq!(action.response_id, Some(action_id));
+        assert_eq!(action.values.overlay_x, 0.25);
+        drop(sender);
+        runtime.executor.block_on(task).unwrap();
+
+        // A queued old-session save and action survive in a channel, but must
+        // have no disk, status or response effects after service recreation.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sender = runtime.vr_input_sender(tx, alive.clone());
+        let a = set_numeric_setting(&page, SettingId::OverlayX, 0.2).unwrap();
+        sender.submit(&a.page, a.command.unwrap()).unwrap();
+        sender
+            .submit(&a.page, SettingsCommand::PauseRecovery)
+            .unwrap();
+        runtime.execute("pause", Patch::default()).unwrap();
+        runtime.execute("connect", Patch::default()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let revision = runtime.view().settings_revision;
+        let task = runtime.executor.spawn(run_vr_settings_commands(
+            runtime.clone(),
+            page,
+            rx,
+            views,
+            alive,
+        ));
+        runtime.executor.block_on(task).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(runtime.view().settings_revision, revision);
+        assert!(
+            sender
+                .submit(&a.page, SettingsCommand::TestNotification)
+                .is_err()
+        );
+        assert!(gate.try_reserve());
+        gate.release();
+        runtime.execute("pause", Patch::default()).unwrap();
+        drop(runtime);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn offline_overlay_survives_volume_save_and_mode_change() {
@@ -2055,6 +2573,106 @@ mod tests {
         runtime.execute("pause", Patch::default()).unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// Regression: switching the notification route restarted the receivers, and
+    /// Discord holds back a new session after repeated connections.
+    #[test]
+    fn switching_overlay_mode_keeps_the_discord_session_and_receiver_changes_restart_it() {
+        use tokio::sync::oneshot::{self, error::TryRecvError};
+        let dir = std::env::temp_dir().join(format!(
+            "ditovr-mode-switch-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let config = Config {
+            client_id: "123".into(),
+            client_secret: "fixture-secret".into(),
+            notification_sound: "default".into(),
+            notification_volume: 0.6,
+            overlay_mode: OverlayMode::Xsoverlay,
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &config).unwrap();
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.offline_receive = true;
+        runtime
+            .executor
+            .block_on(async { runtime.inner.lock().await.cfg = config });
+        runtime.execute("connect", Patch::default()).unwrap();
+        // Offline receivers spawn no Discord task. This stand-in is dropped, closing
+        // the channel, exactly when the receivers are stopped.
+        let (held, mut session) = oneshot::channel::<()>();
+        let overlay = runtime.executor.block_on(async {
+            let mut inner = runtime.inner.lock().await;
+            let services = inner.services.as_mut().unwrap();
+            services.tasks.push(tokio::spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            }));
+            services.fake_overlay_instance.clone()
+        });
+        runtime.discord.store(2, Ordering::SeqCst);
+        runtime.control.set_bot_status(BotStatus::Online);
+
+        let switch = |mode, source| Patch {
+            overlay_mode: Some(mode),
+            edit_source: Some(source),
+            ..Patch::default()
+        };
+        for (mode, source) in [
+            (OverlayMode::Native, EditSource::Vr),
+            (OverlayMode::Auto, EditSource::Desktop),
+            (OverlayMode::Disabled, EditSource::Vr),
+            (OverlayMode::Xsoverlay, EditSource::Desktop),
+            (OverlayMode::Native, EditSource::Desktop),
+        ] {
+            let view = runtime.execute("save", switch(mode, source)).unwrap();
+            assert!(view.running);
+            assert_eq!(view.overlay_mode, mode);
+            assert_eq!(view.discord, 2, "{mode:?} dropped the Discord session");
+            assert!(matches!(view.bot_status, BotStatus::Online));
+            assert_eq!(config::setup_defaults(&path).unwrap().overlay_mode, mode);
+            assert_eq!(session.try_recv(), Err(TryRecvError::Empty));
+        }
+
+        // A failed route switch keeps receiving too.
+        runtime.fail_save.store(true, Ordering::SeqCst);
+        assert!(
+            runtime
+                .execute("save", switch(OverlayMode::Auto, EditSource::Vr))
+                .is_err()
+        );
+        runtime.fail_save.store(false, Ordering::SeqCst);
+        assert!(runtime.view().running);
+        assert_eq!(runtime.view().overlay_mode, OverlayMode::Native);
+        assert_eq!(session.try_recv(), Err(TryRecvError::Empty));
+
+        // A setting the receivers read replaces them, but not the overlay.
+        let view = runtime
+            .execute(
+                "save",
+                Patch {
+                    overlay_mode: Some(OverlayMode::Auto),
+                    volume: Some(55.0),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert!(view.running);
+        assert_eq!(session.try_recv(), Err(TryRecvError::Closed));
+        runtime.executor.block_on(async {
+            let inner = runtime.inner.lock().await;
+            let services = inner.services.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&overlay, &services.fake_overlay_instance));
+            assert_eq!(services.overlay_mode, OverlayMode::Auto);
+            assert_eq!(services.fake_notifier_config.notification_volume, 0.55);
+        });
+        runtime.execute("pause", Patch::default()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2761,10 +3379,11 @@ mod tests {
         assert_eq!(on_disk.notification_timeout, 12.0);
         assert_eq!(on_disk.overlay_x, 0.5);
 
-        // 3. PreviewOverlay command is a no-op when disabled or Xsoverlay, and errors when Native is disconnected.
-        let noop_xs = dispatch_command(&runtime, SettingsCommand::PreviewOverlay).unwrap();
-        assert!(!noop_xs.error);
-        assert!(noop_xs.conflict_warning.is_none());
+        // 3. An unavailable preview returns an explanation for the VR dashboard.
+        let err = dispatch_command(&runtime, SettingsCommand::PreviewOverlay)
+            .err()
+            .unwrap();
+        assert!(err.contains("表示方式"));
         runtime.executor.block_on(async {
             runtime.inner.lock().await.conflict_warning = Some("old warning".into());
         });
@@ -2780,8 +3399,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let noop_disabled = dispatch_command(&runtime, SettingsCommand::PreviewOverlay).unwrap();
-        assert!(!noop_disabled.error);
+        let err = dispatch_command(&runtime, SettingsCommand::PreviewOverlay)
+            .err()
+            .unwrap();
+        assert!(err.contains("表示方式"));
 
         runtime
             .execute(
@@ -2793,6 +3414,13 @@ mod tests {
             )
             .unwrap();
         assert!(dispatch_command(&runtime, SettingsCommand::PreviewOverlay).is_err());
+        runtime.executor.block_on(async {
+            runtime.inner.lock().await.cfg.notification_sound_only = true;
+        });
+        let err = dispatch_command(&runtime, SettingsCommand::PreviewOverlay)
+            .err()
+            .unwrap();
+        assert!(err.contains("通知音のみ"));
     }
 
     #[test]
@@ -2894,6 +3522,7 @@ mod tests {
             initial_page,
             cmd_rx,
             view_tx,
+            Arc::new(AtomicBool::new(true)),
         ));
 
         // Conflict detection runs through dispatch_page_command when Desktop has an unsaved draft.
@@ -2978,6 +3607,74 @@ mod tests {
             .block_on(async { tokio::time::timeout(Duration::from_secs(5), task).await })
             .unwrap()
             .unwrap();
+    }
+
+    /// Regression: after a notification pinned the cached sound, saving settings
+    /// must replace the file in the same directory and keep receiving.
+    #[test]
+    fn saving_with_a_pinned_notification_sound_keeps_receiving() {
+        // Pins last for the process lifetime, so these fixtures stay in the OS temp.
+        let directory = std::env::temp_dir().join(format!(
+            "ditovr-pinned-save-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let settings = directory.join("DiToVR");
+        std::fs::create_dir_all(&settings).unwrap();
+        let path = settings.join("config.json");
+        let source = directory.join("source.mp3");
+        std::fs::write(
+            &source,
+            include_bytes!("../../tests/fixtures/audio/sine-1ch.mp3"),
+        )
+        .unwrap();
+        let config = Config {
+            client_id: "123".into(),
+            client_secret: "fixture-secret".into(),
+            notification_sound: source.to_str().unwrap().into(),
+            ..Config::default()
+        };
+        config::save_setup_at(&path, &config).unwrap();
+        let mut runtime = Runtime::at(path.clone(), true, None).unwrap();
+        runtime.preview = false;
+        runtime.offline_receive = true;
+        runtime
+            .executor
+            .block_on(async { runtime.inner.lock().await.cfg = config });
+        runtime.execute("connect", Patch::default()).unwrap();
+        let prepared = runtime.executor.block_on(async {
+            let inner = runtime.inner.lock().await;
+            let services = inner.services.as_ref().unwrap();
+            services.fake_notifier_config.notification_sound.clone()
+        });
+        assert!(std::path::Path::new(&prepared).starts_with(settings.join("sound-cache")));
+        ditovr_core::vr::notification_audio_path(&prepared).unwrap();
+
+        // A change that reconnects the receivers, then one applied live.
+        let view = runtime
+            .execute(
+                "save",
+                Patch {
+                    volume: Some(55.0),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert!(view.running);
+        let view = runtime
+            .execute(
+                "save",
+                Patch {
+                    overlay_x: Some(0.25),
+                    ..Patch::default()
+                },
+            )
+            .unwrap();
+        assert!(view.running);
+        let saved = config::setup_defaults(&path).unwrap();
+        assert_eq!(saved.notification_volume, 0.55);
+        assert_eq!(saved.overlay_x, 0.25);
+        runtime.execute("pause", Patch::default()).unwrap();
     }
 
     #[test]

@@ -3,14 +3,14 @@ use super::ipc::{DiscordIPC, IpcError};
 use super::receive::ReceiveControl;
 use crate::config::Config;
 use crate::diagnostics::{Outcome, Trace};
-use crate::vr::XsOverlaySender;
+use crate::vr::{XsOverlaySender, DELIVERY_WINDOW};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 
 // 使いまわし用の定数定義
 const DISCORD_TOKEN_URL: &str = "https://discord.com/api/oauth2/token";
@@ -22,6 +22,14 @@ const EVT_READY: &str = "READY";
 const MAX_SEEN_IDS: usize = 1000;
 const MAX_PENDING_DISPATCHES: usize = 128;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Discord holds back READY once the same application has connected repeatedly (about
+/// 30 seconds each after two quick connections). Giving up sooner only reconnects into the
+/// same wait; a closed pipe is still reported at once.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+/// AUTHENTICATE and SUBSCRIBE: abandoning one costs a whole new session.
+const SESSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 const METADATA_TIMEOUT: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +38,13 @@ enum AuthFailure {
     InvalidToken,
     MissingScope,
     ActionRequired,
+}
+
+/// 接続の失敗が続くほど待ち時間を倍にする（上限あり）。
+fn reconnect_delay(failures: u32) -> Duration {
+    RECONNECT_DELAY
+        .saturating_mul(1u32.checked_shl(failures).unwrap_or(u32::MAX))
+        .min(MAX_RECONNECT_DELAY)
 }
 
 fn token_failure(
@@ -268,7 +283,10 @@ pub struct DiscordRPCNotifier {
     config: Config,
     xs_sender: XsOverlaySender,
     http_client: Client,
-    pending_dispatches: VecDeque<Value>,
+    /// RPC の応答待ち中に届いた通知と、その受信時刻。
+    pending_dispatches: VecDeque<(Instant, Value)>,
+    /// `recv_async` が直前に返したフレームの受信時刻。
+    dispatch_received: Option<Instant>,
     seen_message_ids: SeenIds,
     current_user_id: Option<String>,
     authorization_attempted: bool,
@@ -308,6 +326,7 @@ impl DiscordRPCNotifier {
             xs_sender,
             http_client,
             pending_dispatches: VecDeque::new(),
+            dispatch_received: None,
             seen_message_ids: SeenIds::default(),
             current_user_id: None,
             authorization_attempted: false,
@@ -355,7 +374,8 @@ impl DiscordRPCNotifier {
             if !self.ipc.is_connected() {
                 return Err(IpcError::Disconnected);
             }
-            if let Some(dispatch) = self.pending_dispatches.pop_front() {
+            if let Some((received, dispatch)) = self.pending_dispatches.pop_front() {
+                self.dispatch_received = Some(received);
                 return Ok(Some((1, dispatch)));
             }
             let remaining = if let Some(rem) = timeout.checked_sub(start.elapsed()) {
@@ -365,7 +385,10 @@ impl DiscordRPCNotifier {
             };
             let step_timeout = remaining.min(Duration::from_millis(100));
             match self.ipc.recv_timeout(step_timeout).await {
-                Ok(Some(frame)) => return Ok(Some(frame)),
+                Ok(Some(frame)) => {
+                    self.dispatch_received = Some(Instant::now());
+                    return Ok(Some(frame));
+                }
                 Ok(None) => {
                     if start.elapsed() >= timeout {
                         return Ok(None);
@@ -429,7 +452,8 @@ impl DiscordRPCNotifier {
                             self.pending_dispatches.pop_front();
                             eprintln!("⚠️ 通知が集中したため、古い保留通知を破棄しました。");
                         }
-                        self.pending_dispatches.push_back(response);
+                        self.pending_dispatches
+                            .push_back((Instant::now(), response));
                     }
                 }
                 _ => return Err(AuthFailure::Retry(RETRY_DELAY)),
@@ -442,7 +466,7 @@ impl DiscordRPCNotifier {
             "cmd": "AUTHENTICATE", "args": { "access_token": access_token },
             "nonce": uuid::Uuid::new_v4().to_string()
         });
-        let response = self.rpc_request(&payload, Duration::from_secs(5)).await?;
+        let response = self.rpc_request(&payload, SESSION_REQUEST_TIMEOUT).await?;
         let id = response
             .get("data")
             .and_then(|d| d.get("user"))
@@ -683,6 +707,13 @@ impl DiscordRPCNotifier {
         } else {
             Outcome::ReceivedNotification
         });
+        // 購読の応答待ちなどで保留した通知は、古ければ表示も重複記録もしない。
+        let received = self.dispatch_received.take().unwrap_or_else(Instant::now);
+        if received.elapsed() >= DELIVERY_WINDOW {
+            self.record(Outcome::DropExpired);
+            eprintln!("⚠️ 受信から時間がたった通知を破棄しました。");
+            return;
+        }
         // Both RPC notification and message events wrap the message in `data.message`.
         // Accept a flat message too, without losing the author or message ID.
         let message = data.get("message").unwrap_or(&data);
@@ -697,7 +728,10 @@ impl DiscordRPCNotifier {
             self.record(Outcome::FilteredMode);
             return;
         }
-        let sender = self.xs_sender.with_notification_gate(gate);
+        let sender = self
+            .xs_sender
+            .with_notification_gate(gate)
+            .with_received_at(received);
         if message.get("blocked").and_then(Value::as_bool) == Some(true) {
             self.record(Outcome::FilteredBlocked);
             return;
@@ -831,8 +865,61 @@ impl DiscordRPCNotifier {
         }
     }
 
+    /// 接続済みのパイプで HELLO を送り、READY を待つ。
+    async fn handshake(&mut self) -> bool {
+        let handshake_data = serde_json::json!({
+            "v": 1,
+            "client_id": self.config.client_id
+        });
+        if !self.ipc.send(0, &handshake_data).await {
+            println!("❌ [エラー] Discordハンドシェイクを送信できません。");
+            return false;
+        }
+        let started = tokio::time::Instant::now();
+        match self.recv_async(HANDSHAKE_TIMEOUT).await {
+            Ok(Some((opcode, resp))) => {
+                if opcode == -1 || resp.get("evt").and_then(|v| v.as_str()) != Some(EVT_READY) {
+                    println!("❌ [エラー] Discordハンドシェイク失敗。");
+                    return false;
+                }
+                if let Some(user_info) = resp.get("data").and_then(|d| d.get("user")) {
+                    if let Some(id) = user_info.get("id").and_then(|i| i.as_str()) {
+                        self.current_user_id = Some(id.to_string());
+                    }
+                }
+                println!(
+                    "✅ [Discord RPC] ハンドシェイク成功！（応答まで {} ms）",
+                    started.elapsed().as_millis()
+                );
+                true
+            }
+            Ok(None) => {
+                println!(
+                    "❌ [エラー] Discordハンドシェイクの応答がありません（{} 秒）。",
+                    started.elapsed().as_secs()
+                );
+                false
+            }
+            Err(_) => {
+                println!("❌ [エラー] Discordハンドシェイク中に切断されました。");
+                false
+            }
+        }
+    }
+
+    /// 失敗した接続を閉じ、再試行まで待つ。`at_least` は応答が指定した待ち時間。
+    async fn wait_to_reconnect(&mut self, failures: &mut u32, at_least: Duration) {
+        self.ipc.close();
+        let delay = reconnect_delay(*failures).max(at_least);
+        *failures = failures.saturating_add(1);
+        eprintln!("⚠️ [Discord RPC] {} 秒後に再接続します。", delay.as_secs());
+        sleep(delay).await;
+    }
+
     /// Discord との接続・認証・通知購読・イベント受信をループで回し続けるメインエンジン
     pub async fn start(&mut self) {
+        // 購読まで完了するたびに 0 へ戻す、連続した接続失敗の回数。
+        let mut failures = 0;
         'connection: loop {
             self.status.store(1, Ordering::SeqCst);
             self.whitelist_status.store(
@@ -855,49 +942,17 @@ impl DiscordRPCNotifier {
                 continue;
             }
 
-            let handshake_data = serde_json::json!({
-                "v": 1,
-                "client_id": self.config.client_id
-            });
-            if !self.ipc.send(0, &handshake_data).await {
-                self.ipc.close();
-                sleep(Duration::from_secs(3)).await;
+            if !self.handshake().await {
+                self.wait_to_reconnect(&mut failures, Duration::ZERO).await;
                 continue;
-            }
-
-            match self.recv_async(Duration::from_secs(5)).await {
-                Ok(Some((opcode, resp))) => {
-                    if opcode == -1 || resp.get("evt").and_then(|v| v.as_str()) != Some(EVT_READY) {
-                        println!("❌ [エラー] Discordハンドシェイク失敗。");
-                        self.ipc.close();
-                        sleep(Duration::from_secs(3)).await;
-                        continue;
-                    }
-                    if let Some(user_info) = resp.get("data").and_then(|d| d.get("user")) {
-                        if let Some(id) = user_info.get("id").and_then(|i| i.as_str()) {
-                            self.current_user_id = Some(id.to_string());
-                        }
-                        println!("✅ [Discord RPC] ハンドシェイク成功！");
-                    }
-                }
-                _ => {
-                    println!("❌ [エラー] Discordハンドシェイク応答タイムアウトまたは切断");
-                    self.ipc.close();
-                    sleep(Duration::from_secs(3)).await;
-                    continue;
-                }
             }
 
             match self.authorize_and_authenticate().await {
                 Ok(()) => {}
                 Err(AuthFailure::Retry(delay)) => {
                     self.status.store(3, Ordering::SeqCst);
-                    self.ipc.close();
-                    eprintln!(
-                        "⚠️ 認証通信が一時的に利用できません。{} 秒後に再試行します。",
-                        delay.as_secs()
-                    );
-                    sleep(delay).await;
+                    eprintln!("⚠️ 認証通信が一時的に利用できません。");
+                    self.wait_to_reconnect(&mut failures, delay).await;
                     continue;
                 }
                 Err(_) => {
@@ -915,12 +970,14 @@ impl DiscordRPCNotifier {
                 "args": {},
                 "nonce": nonce
             });
-            match self.rpc_request(&sub_payload, Duration::from_secs(5)).await {
+            match self
+                .rpc_request(&sub_payload, SESSION_REQUEST_TIMEOUT)
+                .await
+            {
                 Ok(_) => {}
                 Err(AuthFailure::Retry(delay)) => {
                     self.status.store(3, Ordering::SeqCst);
-                    self.ipc.close();
-                    sleep(delay).await;
+                    self.wait_to_reconnect(&mut failures, delay).await;
                     continue;
                 }
                 Err(_) => {
@@ -935,14 +992,13 @@ impl DiscordRPCNotifier {
             for channel in self.config.whitelist_channel_ids.clone() {
                 let subscription = serde_json::json!({"cmd":"SUBSCRIBE", "evt": EVT_MESSAGE_CREATE, "args":{"channel_id":channel}, "nonce":uuid::Uuid::new_v4().to_string()});
                 match self
-                    .rpc_request(&subscription, Duration::from_secs(5))
+                    .rpc_request(&subscription, SESSION_REQUEST_TIMEOUT)
                     .await
                 {
                     Ok(_) => {}
                     Err(AuthFailure::Retry(delay)) => {
                         self.status.store(3, Ordering::SeqCst);
-                        self.ipc.close();
-                        sleep(delay).await;
+                        self.wait_to_reconnect(&mut failures, delay).await;
                         continue 'connection;
                     }
                     Err(_) => rejected = true,
@@ -959,6 +1015,7 @@ impl DiscordRPCNotifier {
                 Ordering::SeqCst,
             );
             self.status.store(2, Ordering::SeqCst);
+            failures = 0;
 
             let mut last_ping_time = tokio::time::Instant::now();
             while self.ipc.is_connected() {
@@ -987,10 +1044,9 @@ impl DiscordRPCNotifier {
                     }
                 }
             }
-            self.ipc.close();
             self.receive_control.set_rpc_user(None);
             self.status.store(3, Ordering::SeqCst);
-            sleep(Duration::from_secs(3)).await;
+            self.wait_to_reconnect(&mut failures, Duration::ZERO).await;
         }
     }
 }
@@ -1295,7 +1351,7 @@ mod tests {
         assert_eq!(first.title, "Alice");
         assert_eq!(first.content, "Test Server / #general\nhello");
         assert_eq!(notifier.pending_dispatches.len(), 1);
-        let pending = notifier.pending_dispatches.pop_front().unwrap();
+        let (_, pending) = notifier.pending_dispatches.pop_front().unwrap();
         notifier.handle_dispatch(&pending).await;
         assert_eq!(
             rx.recv().await.unwrap().content,
@@ -1658,6 +1714,111 @@ mod tests {
             Ok(())
         );
         peer.await.unwrap();
+    }
+
+    #[test]
+    fn reconnect_delay_doubles_from_three_seconds_up_to_the_cap() {
+        let seconds: Vec<_> = (0..7).map(|n| reconnect_delay(n).as_secs()).collect();
+        assert_eq!(seconds, [3, 6, 12, 24, 48, 60, 60]);
+        assert_eq!(reconnect_delay(u32::MAX), MAX_RECONNECT_DELAY);
+    }
+
+    /// Regression: a rate limited Discord answers the handshake late. The former
+    /// 5 second limit dropped such a session and reconnected into the same wait.
+    #[tokio::test]
+    async fn handshake_waits_for_a_ready_that_arrives_after_five_seconds() {
+        let name = format!(r"\\.\pipe\discord-vr-test-{}", uuid::Uuid::new_v4());
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        let peer = tokio::spawn(async move {
+            let mut header = [0u8; 8];
+            server.read_exact(&mut header).await.unwrap();
+            let length = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+            let mut body = vec![0; length];
+            server.read_exact(&mut body).await.unwrap();
+            sleep(Duration::from_millis(5_500)).await;
+            let ready = serde_json::to_vec(
+                &serde_json::json!({"cmd":"DISPATCH","evt":"READY","data":{"user":{"id":"42"}}}),
+            )
+            .unwrap();
+            let mut frame = 1i32.to_le_bytes().to_vec();
+            frame.extend_from_slice(&(ready.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&ready);
+            server.write_all(&frame).await.unwrap();
+            server
+        });
+        let (sender, _receiver) =
+            crate::vr::create_diagnostic_channel(Client::new(), Arc::new(AtomicBool::new(false)));
+        let mut notifier = DiscordRPCNotifier::new(Config::default(), sender, Client::new());
+        notifier.ipc = DiscordIPC::from_stream(client);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(20), notifier.handshake())
+                .await
+                .unwrap()
+        );
+        assert_eq!(notifier.current_user_id.as_deref(), Some("42"));
+        drop(peer.await.unwrap());
+    }
+
+    /// Regression: a notification held while a slow subscription was answered got a
+    /// fresh delivery window and appeared long after it arrived.
+    #[tokio::test]
+    async fn notifications_held_during_a_slow_subscription_expire_from_their_arrival() {
+        let name = format!(r"\\.\pipe\discord-vr-test-{}", uuid::Uuid::new_v4());
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        let (sender, mut queued) =
+            crate::vr::create_diagnostic_channel(Client::new(), Arc::new(AtomicBool::new(false)));
+        let mut notifier = DiscordRPCNotifier::new(Config::default(), sender, Client::new());
+        notifier.ipc = DiscordIPC::from_stream(client);
+        // Each subscription is answered after a notification arrived, then time passes.
+        for (id, waited) in [("old", 6), ("recent", 10)] {
+            for value in [
+                serde_json::json!({"cmd":"DISPATCH","evt":"NOTIFICATION_CREATE","data":{"title":id,"message":{"id":id,"author":{"id":"9","username":id},"content":"body"}}}),
+                serde_json::json!({"cmd":"SUBSCRIBE","nonce":id,"data":{}}),
+            ] {
+                let bytes = serde_json::to_vec(&value).unwrap();
+                let mut frame = 1i32.to_le_bytes().to_vec();
+                frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                frame.extend_from_slice(&bytes);
+                server.write_all(&frame).await.unwrap();
+            }
+            notifier
+                .rpc_request(
+                    &serde_json::json!({"cmd":"SUBSCRIBE","nonce":id}),
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(waited)).await;
+            tokio::time::resume();
+        }
+        assert_eq!(notifier.pending_dispatches.len(), 2);
+        for _ in 0..2 {
+            let (_, frame) = notifier
+                .recv_async(Duration::from_secs(1))
+                .await
+                .unwrap()
+                .unwrap();
+            notifier.handle_dispatch(&frame).await;
+        }
+        // 16 seconds old: dropped. 10 seconds old: delivered with what is left.
+        let delivered = queued.try_recv().unwrap();
+        assert_eq!(delivered.title, "recent");
+        assert!(delivered.expires_in() <= Duration::from_secs(5));
+        assert!(delivered.expires_in() > Duration::from_secs(3));
+        assert!(queued.try_recv().is_err());
+        assert!(!notifier.seen_message_ids.contains("old"));
+        drop(server);
     }
 
     #[tokio::test]

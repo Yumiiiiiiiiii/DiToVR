@@ -413,6 +413,8 @@ pub fn setup_defaults(path: &Path) -> io::Result<Config> {
 pub fn save_setup_at(path: &Path, config: &Config) -> io::Result<()> {
     let _guard = write_lock()?;
     config.validate().map_err(io::Error::other)?;
+    crate::audio::validate_local_sound_file(&config.notification_sound)
+        .map_err(io::Error::other)?;
     let previous = setup_defaults(path)?;
     let mut raw = match read_document(path) {
         Ok(raw) => raw,
@@ -542,12 +544,31 @@ pub fn save_sound_only_at(path: &Path, enabled: bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    // Sound URL tests pin their ancestor directories for the process lifetime.
+    // Keep atomic config replacements below a separate parent, rather than
+    // writing directly into the shared OS temp directory those tests hold.
+    struct TestDirectory(PathBuf);
+    impl TestDirectory {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ditovr-config-test-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn onboarding_resumes_until_completed_and_preserves_existing_configuration() {
+        let directory = TestDirectory::new();
         assert!(Config::default().needs_onboarding());
         let legacy = valid_config();
         assert!(!legacy.needs_onboarding());
-        let path = std::env::temp_dir().join(format!(
+        let path = directory.0.join(format!(
             "discord-vr-onboarding-{}.json",
             uuid::Uuid::new_v4()
         ));
@@ -573,7 +594,10 @@ mod tests {
 
     #[test]
     fn onboarding_can_be_dismissed_before_the_app_is_configured() {
-        let dir = std::env::temp_dir().join(format!("discord-vr-first-{}", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let dir = directory
+            .0
+            .join(format!("discord-vr-first-{}", uuid::Uuid::new_v4()));
         let path = dir.join("config.json");
         // 設定ファイルが未作成でも閉じられる。
         assert!(setup_defaults(&path).unwrap().needs_onboarding());
@@ -606,8 +630,10 @@ mod tests {
 
     #[test]
     fn every_protected_secret_is_decoded_by_both_load_paths() {
-        let path =
-            std::env::temp_dir().join(format!("discord-vr-secrets-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("discord-vr-secrets-{}.json", uuid::Uuid::new_v4()));
         let cfg = Config {
             access_token: "all-paths-access".into(),
             refresh_token: "all-paths-refresh".into(),
@@ -718,8 +744,10 @@ mod tests {
 
     #[test]
     fn overlay_settings_round_trip_and_reset_placement() {
-        let path =
-            std::env::temp_dir().join(format!("ditovr-overlay-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("ditovr-overlay-{}.json", uuid::Uuid::new_v4()));
         let mut raw = serde_json::to_value(valid_config()).unwrap();
         raw["EXTENSION"] = serde_json::json!({"enabled": true});
         fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
@@ -759,8 +787,10 @@ mod tests {
 
     #[test]
     fn migration_preserves_tokens_and_extensions_without_overwriting() {
-        let directory =
-            std::env::temp_dir().join(format!("discord-vr-migrate-{}", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let directory = directory
+            .0
+            .join(format!("discord-vr-migrate-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&directory).unwrap();
         let previous = directory.join("old.json");
         let destination = directory.join("new.json");
@@ -796,8 +826,10 @@ mod tests {
 
     #[test]
     fn mode_changes_survive_token_refresh_and_reject_broken_settings() {
-        let path =
-            std::env::temp_dir().join(format!("discord-vr-mode-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("discord-vr-mode-{}.json", uuid::Uuid::new_v4()));
         let cfg = Config {
             notification_sound: "default".into(),
             notification_volume: 0.6,
@@ -832,13 +864,15 @@ mod tests {
 
     #[test]
     fn bot_token_and_receive_mode_round_trip_without_losing_oauth_credentials() {
+        let directory = TestDirectory::new();
         use crate::discord::receive::ReceiveMode;
         let mut cfg = valid_config();
         cfg.bot_token = "dummy-bot-token".into();
         cfg.bot_guild_id = "300".into();
         cfg.bot_user_id = "200".into();
-        let path =
-            std::env::temp_dir().join(format!("discord-vr-bot-{}.json", uuid::Uuid::new_v4()));
+        let path = directory
+            .0
+            .join(format!("discord-vr-bot-{}.json", uuid::Uuid::new_v4()));
         save_setup_at(&path, &cfg).unwrap();
         assert!(!fs::read_to_string(&path)
             .unwrap()
@@ -871,9 +905,10 @@ mod tests {
 
     #[test]
     fn whitelist_validates_ids_and_survives_secret_and_mode_updates() {
+        let directory = TestDirectory::new();
         let mut cfg = valid_config();
         cfg.whitelist_channel_ids = vec!["123456789012345678".into(), "234567890123456789".into()];
-        let path = std::env::temp_dir().join(format!(
+        let path = directory.0.join(format!(
             "discord-vr-whitelist-{}.json",
             uuid::Uuid::new_v4()
         ));
@@ -946,8 +981,10 @@ mod tests {
 
     #[test]
     fn recovery_settings_round_trip_and_preserve_unknown_keys_and_tokens() {
-        let path =
-            std::env::temp_dir().join(format!("ditovr-recovery-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("ditovr-recovery-{}.json", uuid::Uuid::new_v4()));
         let mut raw = serde_json::json!({
             "CLIENT_ID": "123456789",
             "CLIENT_SECRET": "test-secret",
@@ -980,8 +1017,10 @@ mod tests {
 
     #[test]
     fn sound_only_persists_without_losing_tokens_or_extensions_and_rejects_mute() {
-        let path =
-            std::env::temp_dir().join(format!("ditovr-sound-mode-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("ditovr-sound-mode-{}.json", uuid::Uuid::new_v4()));
         let mut cfg = valid_config();
         save_setup_at(&path, &cfg).unwrap();
         let unchanged = fs::read(&path).unwrap();
@@ -1026,8 +1065,10 @@ mod tests {
 
     #[test]
     fn theme_survives_save_and_other_settings_updates() {
-        let path =
-            std::env::temp_dir().join(format!("discord-vr-theme-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("discord-vr-theme-{}.json", uuid::Uuid::new_v4()));
         let mut config = valid_config();
         for theme in [
             ThemePreference::Dark,
@@ -1046,7 +1087,10 @@ mod tests {
 
     #[test]
     fn token_save_preserves_settings_and_invalid_file() {
-        let dir = std::env::temp_dir().join(format!("discord-vr-test-{}", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let dir = directory
+            .0
+            .join(format!("discord-vr-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("config.json");
         let mut raw = serde_json::to_value(valid_config()).unwrap();
@@ -1068,7 +1112,10 @@ mod tests {
 
     #[test]
     fn readonly_check_does_not_migrate_plaintext() {
-        let path = std::env::temp_dir().join(format!("discord-vr-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("discord-vr-{}.json", uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec(&valid_config()).unwrap();
         fs::write(&path, &bytes).unwrap();
         load_from_path(&path, false).unwrap();
@@ -1080,8 +1127,10 @@ mod tests {
 
     #[test]
     fn setup_encrypts_immediately_preserves_settings_and_resets_foreign_tokens() {
-        let path =
-            std::env::temp_dir().join(format!("discord-vr-setup-{}.json", uuid::Uuid::new_v4()));
+        let directory = TestDirectory::new();
+        let path = directory
+            .0
+            .join(format!("discord-vr-setup-{}.json", uuid::Uuid::new_v4()));
         let config = valid_config();
         save_setup_at(&path, &config).unwrap();
         assert!(!storage::needs_protection(&read_document(&path).unwrap()));

@@ -1,6 +1,5 @@
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source, source::SineWave};
 use std::{
-    fs::File,
     io::{Cursor, Read},
     path::{Path, PathBuf},
     time::Duration,
@@ -28,7 +27,6 @@ pub fn play(sound: Sound, file: Option<PathBuf>, volume: f32) -> Result<(), &'st
         let path = file.as_deref().ok_or("音声ファイルを選んでください。")?;
         Some(open_decoder(
             path,
-            "ファイルを開けません。選び直してください。",
             "音声を読み込めません。MP3・WAV・Ogg Vorbisを選んでください。",
         )?)
     } else {
@@ -57,7 +55,6 @@ pub fn audition(sound: &str, volume: f64) -> Result<(), &'static str> {
     } else {
         Some(open_decoder(
             Path::new(sound),
-            "音声ファイルを開けません。",
             "音声をデコードできません。",
         )?)
     };
@@ -111,10 +108,10 @@ pub fn play_notification(sound: &str, volume: f64) -> bool {
 
 fn open_decoder(
     path: &Path,
-    open_error: &'static str,
     decode_error: &'static str,
 ) -> Result<Decoder<Cursor<Vec<u8>>>, &'static str> {
-    let input = File::open(path).map_err(|_| open_error)?;
+    let mut opened = ditovr_core::audio::open_local_sound_file(&path.to_string_lossy())?;
+    let input = &mut opened.file;
     let bytes = input
         .metadata()
         .map_err(|_| "ファイルを確認できません。")?
@@ -158,6 +155,7 @@ fn play_samples(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn audition_validates_before_opening_an_audio_device() {
@@ -167,6 +165,18 @@ mod tests {
             audition("relative.wav", 0.6)
                 .unwrap_err()
                 .contains("ファイルを選ぶ")
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn network_sound_is_rejected_before_playback() {
+        let path = r"\\server\share\sound.ogg";
+        assert!(audition(path, 0.6).unwrap_err().contains("選び直し"));
+        assert!(
+            play(Sound::File, Some(path.into()), 60.0)
+                .unwrap_err()
+                .contains("選び直し")
         );
     }
 
@@ -192,16 +202,15 @@ mod tests {
             play(Sound::File, None, 60.),
             Err("音声ファイルを選んでください。")
         );
-        assert!(play_file().contains("ファイルを開けません"));
-        assert!(audition_file().contains("ファイルを開けません"));
+        assert!(play_file().contains("選び直して"));
+        assert!(audition_file().contains("選び直して"));
 
-        let mut file = File::create_new(&path).unwrap();
         for size in [0, MAX_AUDIO_BYTES + 1] {
-            file.set_len(size).unwrap();
+            File::create(&path).unwrap().set_len(size).unwrap();
             assert_eq!(play_file(), FILE_SIZE_ERROR);
             assert_eq!(audition_file(), FILE_SIZE_ERROR);
         }
-
+        let mut file = File::create(&path).unwrap();
         file.set_len(0).unwrap();
         file.write_all(b"invalid audio").unwrap();
         drop(file);

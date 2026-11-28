@@ -80,6 +80,7 @@ pub enum SettingId {
     OverlayScale,
     OverlayRotation,
     OverlayOpacity,
+    PreviewOverlay,
     NotificationSoundOnly,
     NotificationVolume,
     NotificationTimeout,
@@ -117,8 +118,8 @@ pub struct SettingSpec {
 }
 
 impl SettingId {
-    /// Complete ordered list of all 24 VR settings page items, grouped to match Desktop and Core schema.
-    pub const ALL: [Self; 24] = [
+    /// Complete ordered list of VR settings page items, grouped to match Desktop and Core schema.
+    pub const ALL: [Self; 25] = [
         // Tab 1: 通知 (Notification + SoundAndDisplay + actions)
         Self::NotificationSoundOnly,
         Self::NotificationTimeout,
@@ -129,6 +130,7 @@ impl SettingId {
         Self::ResetDefaults,
         // Tab 2: オーバーレイ (Overlay)
         Self::OverlayMode,
+        Self::PreviewOverlay,
         Self::OverlayAnchor,
         Self::OverlayX,
         Self::OverlayY,
@@ -157,6 +159,7 @@ impl SettingId {
             Self::RecoveryPauseToggle | Self::RecoveryRestart => {
                 Some(schema::SettingGroup::RecoveryAndStartup)
             }
+            Self::PreviewOverlay => Some(schema::SettingGroup::Overlay),
             Self::TestNotification | Self::ResetDefaults => None,
             _ => unreachable!(),
         }
@@ -211,6 +214,7 @@ impl SettingId {
             Self::AutoExitWithVr => Some(schema::SettingKey::AutoExitWithVr),
             Self::RecoveryPauseToggle
             | Self::RecoveryRestart
+            | Self::PreviewOverlay
             | Self::TestNotification
             | Self::ResetDefaults => None,
         }
@@ -238,6 +242,14 @@ impl SettingId {
             };
         }
         match self {
+            Self::PreviewOverlay => SettingSpec {
+                id: self,
+                label: "配置プレビュー",
+                description: "保存済みの配置で独自オーバーレイの位置を確認します。",
+                kind: SettingKind::Action,
+                step: None,
+                unit: "",
+            },
             Self::RecoveryPauseToggle => SettingSpec {
                 id: self,
                 label: "自動復旧の一時停止",
@@ -453,6 +465,38 @@ pub struct SettingsPatch {
 }
 
 impl SettingsPatch {
+    /// Preserve earlier explicit edits while an acknowledgement is outstanding.
+    pub fn overlay(&mut self, newer: &Self) {
+        self.overlay_mode = newer.overlay_mode.or(self.overlay_mode);
+        self.overlay_anchor = newer.overlay_anchor.or(self.overlay_anchor);
+        self.overlay_x = newer.overlay_x.or(self.overlay_x);
+        self.overlay_y = newer.overlay_y.or(self.overlay_y);
+        self.overlay_z = newer.overlay_z.or(self.overlay_z);
+        self.overlay_width_m = newer.overlay_width_m.or(self.overlay_width_m);
+        self.overlay_scale = newer.overlay_scale.or(self.overlay_scale);
+        self.overlay_rotation_deg = newer.overlay_rotation_deg.or(self.overlay_rotation_deg);
+        self.overlay_opacity = newer.overlay_opacity.or(self.overlay_opacity);
+        self.overlay_distance_m = newer.overlay_distance_m.or(self.overlay_distance_m);
+        self.notification_sound_only = newer
+            .notification_sound_only
+            .or(self.notification_sound_only);
+        self.notification_volume = newer.notification_volume.or(self.notification_volume);
+        self.notification_timeout = newer.notification_timeout.or(self.notification_timeout);
+        self.max_title_length = newer.max_title_length.or(self.max_title_length);
+        self.max_content_length = newer.max_content_length.or(self.max_content_length);
+        self.xsoverlay_recovery = newer.xsoverlay_recovery.or(self.xsoverlay_recovery);
+        self.xsoverlay_recovery_only_while_steamvr = newer
+            .xsoverlay_recovery_only_while_steamvr
+            .or(self.xsoverlay_recovery_only_while_steamvr);
+        self.xsoverlay_recovery_delay_secs = newer
+            .xsoverlay_recovery_delay_secs
+            .or(self.xsoverlay_recovery_delay_secs);
+        self.xsoverlay_recovery_max_restarts = newer
+            .xsoverlay_recovery_max_restarts
+            .or(self.xsoverlay_recovery_max_restarts);
+        self.auto_exit_with_vr = newer.auto_exit_with_vr.or(self.auto_exit_with_vr);
+    }
+
     pub fn from_values(values: &SettingsValues) -> Self {
         Self {
             overlay_mode: Some(values.overlay_mode),
@@ -997,12 +1041,64 @@ fn float_eq(a: f64, b: f64) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum SettingsCommand {
+    Request(Box<SettingsRequest>),
     SaveSettings(SettingsPatch),
     PauseRecovery,
     ResumeRecovery,
     RestartXsOverlay,
     TestNotification,
     PreviewOverlay,
+}
+
+/// Input-time reservation. The base travels with the edit, never with a worker cache.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsRequest {
+    pub id: u64,
+    pub base: SettingsValues,
+    pub pending_save: SettingsPatch,
+    pub command: SettingsCommand,
+}
+
+pub trait DashboardCommandSink {
+    fn submit(&self, page: &SettingsPage, command: SettingsCommand) -> Result<Option<u64>, String>;
+}
+
+impl DashboardCommandSink for tokio::sync::mpsc::UnboundedSender<SettingsCommand> {
+    fn submit(&self, _: &SettingsPage, command: SettingsCommand) -> Result<Option<u64>, String> {
+        self.send(command)
+            .map(|_| None)
+            .map_err(|_| "操作を送信できませんでした。".into())
+    }
+}
+
+type ReserveInput =
+    dyn Fn(&SettingsPage, SettingsCommand) -> Result<Option<u64>, String> + Send + Sync;
+#[derive(Clone)]
+pub struct SettingsInputSender(std::sync::Arc<ReserveInput>);
+impl SettingsInputSender {
+    pub fn new(
+        reserve: impl Fn(&SettingsPage, SettingsCommand) -> Result<Option<u64>, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(reserve))
+    }
+}
+impl DashboardCommandSink for SettingsInputSender {
+    fn submit(&self, page: &SettingsPage, command: SettingsCommand) -> Result<Option<u64>, String> {
+        (self.0)(page, command)
+    }
+}
+impl From<tokio::sync::mpsc::UnboundedSender<SettingsCommand>> for SettingsInputSender {
+    fn from(sender: tokio::sync::mpsc::UnboundedSender<SettingsCommand>) -> Self {
+        Self::new(move |_, command| {
+            sender
+                .send(command)
+                .map(|_| None)
+                .map_err(|_| "操作を送信できませんでした。".into())
+        })
+    }
 }
 
 /// Non-secret host state delivered to the Dashboard.
@@ -1015,6 +1111,7 @@ pub struct SettingsSnapshot {
     pub error: Option<String>,
     /// True only for a response to a Dashboard command.
     pub command_response: bool,
+    pub response_id: Option<u64>,
 }
 
 /// Host command boundary implemented by the desktop `Runtime` and unit-test fakes.
@@ -1260,6 +1357,8 @@ pub struct SettingsChange {
 /// State of the VR settings page model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsPage {
+    pub pending_request: Option<u64>,
+    pub pending_edits: SettingsPatch,
     pub values: SettingsValues,
     saved_values: SettingsValues,
     saved_revision: u64,
@@ -1273,6 +1372,8 @@ pub struct SettingsPage {
 impl SettingsPage {
     pub fn new(values: SettingsValues, recovery_status: RecoveryStatus) -> Self {
         Self {
+            pending_request: None,
+            pending_edits: SettingsPatch::default(),
             saved_values: values.clone(),
             saved_revision: 0,
             values,
@@ -1311,6 +1412,8 @@ impl SettingsPage {
         warning: Option<String>,
     ) -> Self {
         Self {
+            pending_request: None,
+            pending_edits: SettingsPatch::default(),
             saved_values: values.clone(),
             saved_revision: revision,
             values,
@@ -1320,6 +1423,13 @@ impl SettingsPage {
             last_error: None,
             last_warning: warning,
         }
+    }
+
+    pub fn pending_save_patch(&self, explicit: &SettingsPatch) -> SettingsPatch {
+        let mut patch = self.unsaved_patch();
+        patch.overlay(&self.pending_edits);
+        patch.overlay(explicit);
+        patch
     }
 
     pub fn saved_values(&self) -> &SettingsValues {
@@ -1350,6 +1460,8 @@ impl SettingsPage {
     pub fn discard_unsaved(&self) -> Self {
         let mut next = self.clone();
         next.values = self.saved_values.clone();
+        next.pending_edits = SettingsPatch::default();
+        next.pending_request = None;
         next.last_error = None;
         next
     }
@@ -1455,6 +1567,7 @@ impl SettingsPage {
             SettingId::AutoExitWithVr => SettingValue::Bool(self.values.auto_exit_with_vr),
             SettingId::RecoveryPauseToggle
             | SettingId::RecoveryRestart
+            | SettingId::PreviewOverlay
             | SettingId::TestNotification
             | SettingId::ResetDefaults => SettingValue::Action,
         }
@@ -1606,6 +1719,7 @@ pub fn step_setting(
         }
         SettingId::RecoveryPauseToggle
         | SettingId::RecoveryRestart
+        | SettingId::PreviewOverlay
         | SettingId::TestNotification
         | SettingId::ResetDefaults => Err(NON_STEPPABLE_ITEM),
     }
@@ -1783,6 +1897,14 @@ pub fn activate_setting(
             Ok(SettingsChange {
                 page: next_page,
                 command: Some(SettingsCommand::TestNotification),
+            })
+        }
+        SettingId::PreviewOverlay => {
+            let mut next_page = focused_page;
+            next_page.last_error = None;
+            Ok(SettingsChange {
+                page: next_page,
+                command: Some(SettingsCommand::PreviewOverlay),
             })
         }
         SettingId::ResetDefaults => {
@@ -2364,6 +2486,7 @@ mod tests {
             SettingId::TestNotification,
             SettingId::ResetDefaults,
             SettingId::OverlayMode,
+            SettingId::PreviewOverlay,
             SettingId::OverlayAnchor,
             SettingId::OverlayX,
             SettingId::OverlayY,
@@ -2394,6 +2517,45 @@ mod tests {
 
         let page = default_page();
         assert_eq!(page.visible_items().as_slice(), &SettingId::ALL);
+    }
+
+    #[test]
+    fn dashboard_preview_click_reaches_host() {
+        let page = select_tab(&default_page(), SettingsTab::Overlay);
+        let regions = overlay_render::dashboard_hit_regions(&page);
+        let region = regions
+            .iter()
+            .find(|region| {
+                region.item == SettingId::PreviewOverlay && region.part == HitPart::Activate
+            })
+            .expect("preview button must have a dashboard hit region");
+        let position = [
+            region.rect.x + region.rect.width / 2.0,
+            region.rect.y + region.rect.height / 2.0,
+        ];
+        let mut source = FakeDashboardSource {
+            events: vec![
+                DashboardEvent::Down {
+                    position,
+                    button: PRIMARY_MOUSE_BUTTON,
+                    cursor: 0,
+                },
+                DashboardEvent::Up {
+                    position,
+                    button: PRIMARY_MOUSE_BUTTON,
+                    cursor: 0,
+                },
+            ],
+        };
+        let (page, commands) =
+            poll_dashboard_input(&mut source, &mut DashboardInput::default(), &page, &regions);
+        assert_eq!(commands, vec![SettingsCommand::PreviewOverlay]);
+        let host = FakeHost::default();
+        dispatch_page_command(&host, &page, commands.into_iter().next().unwrap()).unwrap();
+        assert_eq!(
+            host.commands.borrow().as_slice(),
+            &[SettingsCommand::PreviewOverlay]
+        );
     }
 
     #[test]
@@ -3462,7 +3624,7 @@ mod tests {
             ["通知", "オーバーレイ", "動作設定"]
         );
         assert_eq!(page.tab_items(SettingsTab::Notification).len(), 7);
-        assert_eq!(page.tab_items(SettingsTab::Overlay).len(), 10);
+        assert_eq!(page.tab_items(SettingsTab::Overlay).len(), 11);
         assert_eq!(page.tab_items(SettingsTab::Behavior).len(), 7);
 
         for tab in SettingsTab::ALL {

@@ -108,14 +108,18 @@ pub(super) fn needs_protection(config: &Value) -> bool {
 /// Write alongside the original, flush, then atomically replace it on Windows.
 pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> io::Result<()> {
     let temp = path.with_file_name(format!(".config-{}.tmp", uuid::Uuid::new_v4()));
+    let mut step = "create";
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
+        step = "write";
         file.write_all(content)?;
+        step = "sync";
         file.sync_all()?;
         drop(file);
+        step = "replace";
         let source: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
         let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         if unsafe {
@@ -130,7 +134,13 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> io::Result<()> {
         }
         Ok(())
     })();
-    if result.is_err() {
+    if let Err(error) = &result {
+        // Only the step and OS code: paths and contents stay out of the log.
+        eprintln!(
+            "atomic write failed: step={step} kind={:?} os_error={:?}",
+            error.kind(),
+            error.raw_os_error()
+        );
         let _ = fs::remove_file(&temp);
     }
     result
