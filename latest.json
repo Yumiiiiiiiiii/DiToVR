@@ -1,11 +1,11 @@
 {
-  "version": "0.4.2",
-  "notes": "DiToVR 0.4.2。変更内容は GitHub Releases をご覧ください。",
-  "pub_date": "2026-11-20T14:08:44.053Z",
+  "version": "0.5.0",
+  "notes": "DiToVR 0.5.0。変更内容は GitHub Releases をご覧ください。",
+  "pub_date": "2026-11-28T14:36:28.384Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/Yumiiiiiiiiii/discord_To_VR/releases/download/v0.4.2/DiToVR_0.4.2_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUOXF2bFdITWFOaWRucjlqdm95SjlsalFHUWhNMENIRUlFVGp2T1ZqMHlhOWFYUzFlZEdZMWdoRGtJWE9rTGd0a3ZIWjRubExoY0t5YmcxNmNuZEFvTnVLTVdMOW1JTWdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1MTgzNzIyCWZpbGU6RGlUb1ZSXzAuNC4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjQuMgp1dmVsbzREb3dGSnlqSHY3TkJUNnBPS0RVUTJkVFhVUlg2MGlFdWJVaFd2T0MzMWFxY0ZFTEpoRVJIZ0JJLzMwUTE4V2oyYlpiTGRkTzRvV2tJZWZDQT09Cg=="
+      "url": "https://github.com/Yumiiiiiiiiii/discord_To_VR/releases/download/v0.5.0/DiToVR_0.5.0_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUOXF2bFdITWFOaVZaWkR5Y0N3NmxLRkl6ZmNWQitPK0NOaDlxTGI5NWdCbjRlaHp2NHNRbUFldzhZRVJjdkdia0RkR2VVRnUwbkx5K2k0ZWt1eWwxditycm5RT2dMSHdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODc2NTg2CWZpbGU6RGlUb1ZSXzAuNS4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMAovY2gvanhZWmdkNHROeTc0Wm9naUpYNDZlVFBkVXBIUEM2SG5PdldRaHhSbE5PbWliTDNMUFg2YUJlUGhvNlU3MDlRei9oNjZiWXdhY2EvdUhiWG1Cdz09Cg=="
     }
   }
 }
