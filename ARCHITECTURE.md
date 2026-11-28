@@ -1,6 +1,6 @@
 # DiToVR の内部構造
 
-v0.4.0 から、製品本体は Rust のネイティブ UI（GPUI）です。共有 Core（`src/`）を `desktop/` の `runtime.rs` が起動し、画面はその状態（`View`）を読み、操作は `execute` で送ります。v0.3.x までの Tauri／React 構成は Git 履歴とタグ（v0.3.1 以前）に残っています。最近の内部整理の記録は [docs/refactoring/](docs/refactoring/) にあります。
+v0.4.0 から、製品本体は Rust のネイティブ UI（GPUI）です。共有 Core（`src/`）を `desktop/` の `runtime.rs` が起動し、画面はその状態（`View`）を読み、操作は `execute` で送ります。v0.3.x までの Tauri／React 構成は Git 履歴とタグ（v0.3.1 以前）に残っています。
 
 ```mermaid
 flowchart LR
