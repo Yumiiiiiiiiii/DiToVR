@@ -94,7 +94,7 @@ Windows の発行元情報は `desktop/installer/DiToVR.nsi` の `MANUFACTURER` 
 
 1. GitHub リポジトリの Settings → Secrets and variables → Actions で、`TAURI_SIGNING_PRIVATE_KEY` に秘密鍵ファイルの**内容**を登録します。ファイルのパスではありません。この環境の鍵はパスワードなしで生成したため、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` は未設定で構いません。
 2. アプリのバージョンは `desktop/Cargo.toml` の `version` だけを更新します（`scripts/release-manifest.mjs` がタグ・インストーラー名・署名と照合します）。ルートの Cargo は共通ライブラリなので変更不要です。
-3. `docs/release-notes/v<バージョン>.md` に前回からの変更点だけを書き、検証後、同じバージョンの安定版タグ（例えば `v0.2.1`）を公開します。タグの Actions は署名付き NSIS インストーラーと更新情報を検証・生成します。GitHub Release と更新フィードの公開は、Microsoft Store での正式公開を確認した後に `release-after-store.yml` がタグ指定で `release.yml` を起動して行います。次回以降は実行用の ZIP 版と単独の `.sig` を GitHub Release に添付せず、ソースコードは GitHub 標準の「Source code (zip)」「Source code (tar.gz)」から取得します。リリース文にはその Markdown の内容を使用します。`release` ブランチだけのビルドは Actions の成果物を作り、公開更新を変更しません。
+3. `docs/release-notes/v<バージョン>.md` に前回からの変更点だけを書き、検証後、同じバージョンの安定版タグ（例えば `v0.2.1`）を公開します。`release` ブランチへの push では Windows チェックのみ実行します。タグ作成前の署名付きビルドの検証は `release.yml` の Run workflow で `release` ブランチを選んで実行します。公開は行いません。タグの Actions は署名付き NSIS インストーラーと更新情報を検証・生成します。Microsoft Store での正式公開を確認した後、担当者が `release-after-store.yml` を手動実行すると、タグ指定で `release.yml` を起動して GitHub Release と更新フィードを公開します。定期実行はありません。次回以降は実行用の ZIP 版と単独の `.sig` を GitHub Release に添付せず、ソースコードは GitHub 標準の「Source code (zip)」「Source code (tar.gz)」から取得します。リリース文にはその Markdown の内容を使用します。
 
 公開版の更新配信には上の設定が必要です。別のリポジトリへ移す場合は配布先の固定 URL と検証スクリプト、鍵を自分のものへ変更してください。
 

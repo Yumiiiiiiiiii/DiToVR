@@ -2,7 +2,6 @@ name: Microsoft Store
 
 on:
   push:
-    branches: [release]
     tags: ['v*', 'store-v*']
   workflow_dispatch:
     inputs:

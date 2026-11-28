@@ -2,9 +2,8 @@ name: Build and Release
 
 on:
   push:
-    branches: [release]
     tags: ['v*']
-  # Store公開後に release-after-store.yml がタグ指定で実行する。手動でも同じ条件(タグ指定)で実行できる。
+  # release ブランチでの手動実行は署名付きビルドのみ。タグ指定の手動実行は Store 公開確認後に公開する。
   workflow_dispatch:
 
 permissions:
@@ -87,7 +86,7 @@ jobs:
           cargo test --manifest-path desktop/Cargo.toml --locked --features microsoft-store
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test scripts/release-manifest.test.mjs scripts/publish-update-feed.test.mjs scripts/store-manifest.test.mjs scripts/publish-store.test.mjs scripts/store-release-ready.test.mjs scripts/check-store-connection.test.mjs
-      # Tags and the release branch both sign, so a signing problem is found before a tag is cut.
+      # Tags and manual runs on the release branch both sign, so signing can be checked before tagging.
       - name: Build release with updater signatures
         if: github.ref_type == 'tag' || github.ref == 'refs/heads/release'
         env:

@@ -31,10 +31,10 @@ Store 用 feature を有効にして NSIS を作らず、実行ファイル、�
 
 | 操作 | 実行内容 |
 | --- | --- |
-| `release` ブランチへの push | Store 用 MSIX のビルド・テスト・Defender 検査・Actions 成果物への保存 |
+| `release` ブランチへの push | Windows チェックのみ |
 | `vX.Y.Z` タグへの push | 有効化済みの場合、接続確認に成功してからビルド・検査・Store 更新申請 |
 | `store-vX.Y.Z` タグへの push | Store のみビルド・検査・更新申請。GitHub Releases と GitHub 版の更新情報は変更しません |
-| 「Run workflow」→ `build` | ビルド・検査のみ。申請しません |
+| 「Run workflow」→ `build` | Store 用 MSIX のビルド・テスト・Defender 検査・Actions 成果物への保存。申請しません |
 | 「Run workflow」→ `check-connection` | 認証と公開済み製品を読み取り専用で確認。ビルドも更新申請もしません |
 | 「Run workflow」→ `retry-submission` | 指定した既存の `vX.Y.Z` または `store-vX.Y.Z` タグを再ビルド・検査して Store 申請。自動申請の有効化が必要です |
 
@@ -67,7 +67,7 @@ Store 用 feature を有効にして NSIS を作らず、実行ファイル、�
 4. Actions が Store 版テスト、MSIX ビルド、SDK 検証、Defender 検査を行い、検査レポートの SHA-256 と実際の MSIX・内包マニフェストを確認します。その後、公開済みの掲載文・画像・審査メモを引き継いで x64 パッケージを置き換え、認定へ送信します。他のアーキテクチャのパッケージは保持します。
 5. Actions のサマリーで申請 ID と受付状態を確認します。**受付成功は公開完了ではありません**。Microsoft の処理・認定が通ると自動公開され、その後の利用者への更新配信は Store が管理します。
 
-Store のみ更新するときは、通常タグの代わりに `store-v0.2.21` のようなタグを使い、変更点を `docs/release-notes/store-v0.2.21.md` に記載します。バージョンは同じく `desktop/Cargo.toml` で管理し、公開済みパッケージより大きくします。Store 専用タグでは通常の Release workflow は起動せず、GitHub Releases・更新フィード・BOOTH の配布ファイルは変更されません。コードを `release` ブランチへ反映するコミットに `[skip ci]` を付ければ、ブランチ push のビルドも抑制できます。申請用タグのコミットには `[skip ci]` を付けないでください。
+Store のみ更新するときは、通常タグの代わりに `store-v0.2.21` のようなタグを使い、変更点を `docs/release-notes/store-v0.2.21.md` に記載します。バージョンは同じく `desktop/Cargo.toml` で管理し、公開済みパッケージより大きくします。Store 専用タグでは通常の Release workflow は起動せず、GitHub Releases・更新フィード・BOOTH の配布ファイルは変更されません。コードを `release` ブランチへ反映するコミットに `[skip ci]` を付ければ、ブランチ push の Windows チェックを抑制できます。申請用タグのコミットには `[skip ci]` を付けないでください。
 
 既存の下書き・審査中の申請がある場合、バージョンの再利用・巻き戻し、識別情報の不一致、検査失敗時には自動申請を停止します。下書きを自動削除しません。アップロードや commit の途中で失敗・タイムアウトした場合は、ログの申請 ID を使って Partner Center の状態を先に確認してください。同じタグの再実行で未完了の申請を上書きすることはありません。
 
