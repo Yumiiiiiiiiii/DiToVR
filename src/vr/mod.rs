@@ -762,6 +762,12 @@ mod tests {
             std::fs::copy(prepared, &path).unwrap();
             std::fs::remove_file(source).unwrap();
             std::fs::remove_dir_all(cache).unwrap();
+            #[cfg(windows)]
+            let path = {
+                let canonical = std::fs::canonicalize(&path).unwrap();
+                let plain = canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+                std::path::PathBuf::from(plain)
+            };
             Self(path)
         }
         pub(super) fn path(&self) -> &str {
